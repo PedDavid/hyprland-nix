@@ -1,0 +1,20 @@
+#!/bin/sh
+# GDM session entry point for "Hyprland (Nix)" — see
+# /usr/share/wayland-sessions/hyprland-nix.desktop (from install.sh).
+
+# GDM doesn't source shell startup files. GNOME gets them because
+# /usr/bin/gnome-session re-execs itself through `$SHELL -l`; do the same so
+# the session inherits XDG_CONFIG_HOME, PATH, LANG... from ~/.config/shell/login.
+if [ "$1" != --login-env ]; then
+  exec "${SHELL:-/bin/sh}" -l -c 'exec "$0" --login-env' "$0"
+fi
+
+# After the login env: shell/login.d/00-xdg resets XDG_DATA_DIRS, and this
+# appends ~/.nix-profile/share back (needed for Nix apps' .desktop entries).
+. /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+export XDG_CURRENT_DESKTOP=Hyprland
+export XDG_SESSION_DESKTOP=Hyprland
+
+# nixGLIntel exposes Ubuntu's Mesa drivers to Nix-built Hyprland (and to its
+# children, e.g. Quickshell); --no-nixgl stops start-hyprland wrapping it again.
+exec nixGLIntel start-hyprland --no-nixgl -- -c "$HOME/.config/hypr-nix/hyprland.lua"

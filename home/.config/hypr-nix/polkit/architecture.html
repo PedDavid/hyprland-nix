@@ -1,0 +1,494 @@
+<!doctype html>
+<html lang="en" data-theme="catppuccin-latte">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How a pkexec prompt works — Kiro-labelled polkit agent</title>
+<style>
+  /* Themes: pick one with the Theme menu, ?theme=<name>, or press "t" to cycle. */
+  :root, [data-theme="tokyo-night"] {
+    --bg: #1a1b26; --panel: #24283b; --fg: #a9b1d6; --bright: #c0caf5; --dim: #565f89;
+    --accent: #7aa2f7; --green: #9ece6a; --yellow: #e0af68; --red: #f7768e; --magenta: #bb9af7;
+    --code-bg: #16161e; --border: #414868; --border-soft: #292e42; --active-bg: #2f3549;
+  }
+  [data-theme="catppuccin-mocha"] {
+    --bg: #1e1e2e; --panel: #313244; --fg: #bac2de; --bright: #cdd6f4; --dim: #6c7086;
+    --accent: #89b4fa; --green: #a6e3a1; --yellow: #f9e2af; --red: #f38ba8; --magenta: #cba6f7;
+    --code-bg: #11111b; --border: #585b70; --border-soft: #45475a; --active-bg: #45475a;
+  }
+  [data-theme="gruvbox"] {
+    --bg: #282828; --panel: #3c3836; --fg: #d5c4a1; --bright: #fbf1c7; --dim: #928374;
+    --accent: #83a598; --green: #b8bb26; --yellow: #fabd2f; --red: #fb4934; --magenta: #d3869b;
+    --code-bg: #1d2021; --border: #665c54; --border-soft: #504945; --active-bg: #504945;
+  }
+  [data-theme="nord"] {
+    --bg: #2e3440; --panel: #3b4252; --fg: #d8dee9; --bright: #eceff4; --dim: #7b88a1;
+    --accent: #88c0d0; --green: #a3be8c; --yellow: #ebcb8b; --red: #bf616a; --magenta: #b48ead;
+    --code-bg: #272c36; --border: #4c566a; --border-soft: #434c5e; --active-bg: #434c5e;
+  }
+  [data-theme="rose-pine"] {
+    --bg: #191724; --panel: #1f1d2e; --fg: #908caa; --bright: #e0def4; --dim: #6e6a86;
+    --accent: #c4a7e7; --green: #9ccfd8; --yellow: #f6c177; --red: #eb6f92; --magenta: #ebbcba;
+    --code-bg: #13111c; --border: #403d52; --border-soft: #26233a; --active-bg: #26233a;
+  }
+  [data-theme="dracula"] {
+    --bg: #282a36; --panel: #343746; --fg: #e2e2dc; --bright: #f8f8f2; --dim: #6272a4;
+    --accent: #bd93f9; --green: #50fa7b; --yellow: #f1fa8c; --red: #ff5555; --magenta: #ff79c6;
+    --code-bg: #21222c; --border: #44475a; --border-soft: #3a3c4e; --active-bg: #44475a;
+  }
+  [data-theme="everforest"] {
+    --bg: #2d353b; --panel: #343f44; --fg: #d3c6aa; --bright: #e8e1cc; --dim: #859289;
+    --accent: #7fbbb3; --green: #a7c080; --yellow: #dbbc7f; --red: #e67e80; --magenta: #d699b6;
+    --code-bg: #232a2e; --border: #475258; --border-soft: #3d484d; --active-bg: #3d484d;
+  }
+  [data-theme="kanagawa"] {
+    --bg: #1f1f28; --panel: #2a2a37; --fg: #c8c093; --bright: #dcd7ba; --dim: #727169;
+    --accent: #7e9cd8; --green: #98bb6c; --yellow: #e6c384; --red: #e46876; --magenta: #957fb8;
+    --code-bg: #16161d; --border: #54546d; --border-soft: #363646; --active-bg: #363646;
+  }
+  [data-theme="catppuccin-latte"] {
+    --bg: #eff1f5; --panel: #ffffff; --fg: #5c5f77; --bright: #4c4f69; --dim: #8c8fa1;
+    --accent: #1e66f5; --green: #40a02b; --yellow: #c77d0e; --red: #d20f39; --magenta: #8839ef;
+    --code-bg: #e6e9ef; --border: #bcc0cc; --border-soft: #ccd0da; --active-bg: #fbf0d9;
+  }
+  html { color-scheme: dark; } html[data-theme="catppuccin-latte"] { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
+  header, main { max-width: 1280px; margin: 0 auto; padding: 0 20px; }
+  h1 { color: var(--bright); font-size: 1.5rem; margin: 24px 0 4px; }
+  header p { margin: 0 0 12px; color: var(--fg); }
+  code { font-family: "JetBrainsMono Nerd Font", ui-monospace, monospace; font-size: .88em; color: var(--bright);
+         background: var(--code-bg); padding: 1px 5px; border-radius: 3px; overflow-wrap: anywhere; }
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 20px; align-items: start; }
+  @media (max-width: 1000px) { .layout { grid-template-columns: 1fr; } }
+
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0 12px; }
+  button { font: inherit; color: var(--bright); background: var(--panel); border: 1px solid var(--border);
+           padding: 6px 12px; border-radius: 4px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button:focus-visible, .node:focus-visible { outline: 2px solid var(--yellow); outline-offset: 2px; }
+  button[aria-pressed="true"] { background: var(--accent); color: var(--bg); border-color: var(--accent); }
+  .stepcount { color: var(--dim); margin-left: 4px; }
+
+  svg { width: 100%; height: auto; display: block; background: var(--code-bg); border: 1px solid var(--border-soft); border-radius: 6px; }
+  .band { fill: none; stroke-width: 1.5; stroke-dasharray: 6 5; }
+  .band-label { font: 600 13px system-ui, sans-serif; letter-spacing: .04em; }
+  .node rect { fill: var(--panel); stroke: var(--border); stroke-width: 1.5; transition: stroke .2s, fill .2s; }
+  .node text { fill: var(--bright); font: 600 14px system-ui, sans-serif; pointer-events: none; }
+  .node text.sub { fill: var(--fg); font: 12px "JetBrainsMono Nerd Font", ui-monospace, monospace; }
+  .node { cursor: pointer; }
+  .node:hover rect { stroke: var(--accent); }
+  .node.active rect { stroke: var(--yellow); stroke-width: 3; fill: var(--active-bg); }
+  .node.selected rect { stroke: var(--accent); stroke-width: 3; }
+  .node.dimmed { opacity: .35; }
+  .badge rect { fill: var(--magenta); stroke: none; }
+  .badge text { fill: var(--bg); font: 700 10px system-ui, sans-serif; }
+  .badges-off .badge { display: none; }
+  .badges-on .node.ours rect { stroke: var(--magenta); }
+
+  .arrow { fill: none; stroke: var(--border); stroke-width: 2; marker-end: url(#head); transition: stroke .2s; }
+  .arrow.active { stroke: var(--yellow); stroke-width: 3; marker-end: url(#head-on); stroke-dasharray: 8 6; animation: flow 0.8s linear infinite; }
+  .arrow.secret.active { stroke: var(--red); marker-end: url(#head-secret); }
+  .alabel { fill: var(--dim); font: 12px "JetBrainsMono Nerd Font", ui-monospace, monospace; transition: fill .2s; }
+  .alabel.active { fill: var(--yellow); font-weight: 700; }
+  .alabel.secret.active { fill: var(--red); }
+  @keyframes flow { to { stroke-dashoffset: -28; } }
+  @media (prefers-reduced-motion: reduce) { .arrow.active { animation: none; } * { transition: none !important; } }
+
+  aside { background: var(--panel); border: 1px solid var(--border-soft); border-radius: 6px; padding: 16px 18px; position: sticky; top: 12px; }
+  aside h2 { color: var(--bright); font-size: 1.1rem; margin: 0 0 6px; }
+  aside .kind { color: var(--accent); font-size: .85rem; text-transform: uppercase; letter-spacing: .06em; margin: 0 0 8px; }
+  aside dl { margin: 10px 0 0; }
+  aside dt { color: var(--dim); font-size: .8rem; text-transform: uppercase; letter-spacing: .05em; margin-top: 10px; }
+  aside dd { margin: 2px 0 0; }
+  .ours-note { border-left: 3px solid var(--magenta); padding-left: 10px; margin-top: 12px; }
+
+  section { margin: 28px 0; }
+  section h2 { color: var(--bright); font-size: 1.2rem; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--border-soft); border-radius: 6px; padding: 14px 16px; }
+  .card h3 { margin: 0 0 6px; font-size: 1rem; color: var(--bright); }
+  .card.bug h3 { color: var(--red); }
+  .card.key h3 { color: var(--green); }
+  .card button { margin-top: 8px; font-size: .85rem; padding: 4px 10px; }
+  footer { color: var(--dim); font-size: .85rem; padding: 10px 20px 30px; max-width: 1280px; margin: 0 auto; }
+  .marker-off { fill: var(--border); } .marker-on { fill: var(--yellow); } .marker-secret { fill: var(--red); }
+  .band.user { stroke: var(--accent); } .band.root { stroke: var(--red); } .band.desk { stroke: var(--green); }
+  .band-label.user { fill: var(--accent); } .band-label.root { fill: var(--red); } .band-label.desk { fill: var(--green); }
+  .legend { font: 12px system-ui, sans-serif; fill: var(--dim); } .legend.secret { fill: var(--red); }
+  .theme-picker { margin-left: auto; display: flex; gap: 6px; align-items: center; color: var(--dim); }
+  select { font: inherit; color: var(--bright); background: var(--panel); border: 1px solid var(--border); padding: 5px 8px; border-radius: 4px; }
+  select:focus-visible { outline: 2px solid var(--yellow); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>What happens when a Kiro agent runs <code>pkexec</code></h1>
+  <p>Step through one request from start to finish, or click any box for what it is, where it lives, and what we changed.
+     <b style="color:var(--magenta)">OURS</b> tags mark the pieces built in this session; everything else is stock Ubuntu or Nix.</p>
+</header>
+
+<main>
+  <div class="controls" role="toolbar" aria-label="Walkthrough controls">
+    <button id="prev" type="button">◀ Prev</button>
+    <button id="next" type="button">Next ▶</button>
+    <button id="play" type="button" aria-pressed="false">▶ Play</button>
+    <button id="reset" type="button">Overview</button>
+    <button id="ours" type="button" aria-pressed="true">Show OURS tags</button>
+    <span class="stepcount" id="stepcount" aria-live="polite"></span>
+    <label class="theme-picker">Theme
+      <select id="theme" title="Press t to cycle themes">
+        <option value="tokyo-night">Tokyo Night</option>
+        <option value="catppuccin-mocha">Catppuccin Mocha</option>
+        <option value="gruvbox">Gruvbox Dark</option>
+        <option value="nord">Nord</option>
+        <option value="rose-pine">Rosé Pine</option>
+        <option value="dracula">Dracula</option>
+        <option value="everforest">Everforest</option>
+        <option value="kanagawa">Kanagawa</option>
+        <option value="catppuccin-latte">Catppuccin Latte (light)</option>
+      </select>
+    </label>
+  </div>
+
+  <div class="layout">
+    <svg id="diagram" viewBox="0 0 1000 690" role="img" aria-labelledby="svgtitle" class="badges-on">
+      <title id="svgtitle">Request flow between the Kiro shell, pkexec, polkitd, the Quickshell authentication agent and the polkit helper</title>
+      <defs>
+        <marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="marker-off" d="M0,0 L10,5 L0,10 z"/></marker>
+        <marker id="head-on" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="marker-on" d="M0,0 L10,5 L0,10 z"/></marker>
+        <marker id="head-secret" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="marker-secret" d="M0,0 L10,5 L0,10 z"/></marker>
+      </defs>
+
+      <!-- Trust bands -->
+      <rect class="band user" x="10" y="12" width="310" height="666" rx="8"/>
+      <text class="band-label user" x="24" y="36">KIRO SESSION · your user</text>
+      <rect class="band root" x="345" y="12" width="310" height="666" rx="8"/>
+      <text class="band-label root" x="359" y="36">ROOT · system</text>
+      <rect class="band desk" x="680" y="12" width="310" height="666" rx="8"/>
+      <text class="band-label desk" x="694" y="36">YOUR DESKTOP · your user</text>
+
+      <!-- Arrows (drawn first so boxes sit on top) -->
+      <path id="a-kiro-shim"   class="arrow" d="M160,144 L160,226"/>
+      <text id="l-kiro-shim"   class="alabel" x="170" y="190">pkexec journalctl …</text>
+
+      <path id="a-shim-pkexec" class="arrow" d="M290,262 C330,262 330,96 366,96"/>
+      <text id="l-shim-pkexec" class="alabel" x="40" y="328">→ /usr/bin/pkexec /usr/bin/env</text>
+      <text id="l-shim-pkexec2" class="alabel" x="40" y="344">    KIRO_SESSION=… journalctl …</text>
+
+      <path id="a-pkexec-polkitd" class="arrow" d="M410,134 L410,226"/>
+      <text id="l-pkexec-polkitd" class="alabel" x="418" y="168">CheckAuthorization</text>
+      <text id="l-pkexec-polkitd2" class="alabel" x="418" y="184">(policykit.exec)</text>
+
+      <path id="a-polkitd-agent" class="arrow" d="M570,256 L706,256"/>
+      <text id="l-polkitd-agent" class="alabel" x="578" y="246">BeginAuth</text>
+
+      <path id="a-agent-you" class="arrow" d="M800,226 L800,144"/>
+      <text id="l-agent-you" class="alabel" x="792" y="190" text-anchor="end">draws dialog</text>
+
+      <path id="a-you-agent" class="arrow secret" d="M880,144 L880,226"/>
+      <text id="l-you-agent" class="alabel secret" x="890" y="178">password</text>
+
+      <path id="a-agent-lib" class="arrow secret" d="M840,334 L840,416"/>
+      <text id="l-agent-lib" class="alabel secret" x="850" y="380">submit(pw)</text>
+
+      <path id="a-lib-helper" class="arrow secret" d="M706,456 L574,456"/>
+      <text id="l-lib-helper" class="alabel secret" x="580" y="446">spawn+pipe</text>
+
+      <path id="a-helper-polkitd" class="arrow" d="M450,416 L450,334"/>
+      <text id="l-helper-polkitd" class="alabel" x="362" y="372">Response2</text>
+      <text id="l-helper-polkitd2" class="alabel" x="362" y="388">(cookie)</text>
+
+      <path id="a-polkitd-pkexec" class="arrow" d="M560,226 L560,134"/>
+      <text id="l-polkitd-pkexec" class="alabel" x="566" y="210">✓ authorized</text>
+
+      <path id="a-pkexec-target" class="arrow" d="M368,112 C352,112 352,600 372,600"/>
+      <text id="l-pkexec-target" class="alabel" x="362" y="530">exec</text>
+
+      <!-- Nodes: data-id ties to the details below -->
+      <g class="node" data-id="kiro" tabindex="0" role="button" aria-label="Kiro agent shell">
+        <rect x="30" y="70" width="260" height="74" rx="6"/>
+        <text x="46" y="100">Kiro agent shell</text>
+        <text class="sub" x="46" y="124">zsh -c "…" · KIRO_SESSION_ID</text>
+      </g>
+      <g class="node ours" data-id="shim" tabindex="0" role="button" aria-label="pkexec shim, built in this session">
+        <rect x="30" y="226" width="260" height="74" rx="6"/>
+        <text x="46" y="256">pkexec shim</text>
+        <text class="sub" x="46" y="280">~/.config/kiro/bin/pkexec</text>
+        <g class="badge"><rect x="236" y="216" width="46" height="18" rx="3"/><text x="243" y="229">OURS</text></g>
+      </g>
+
+      <g class="node" data-id="pkexec" tabindex="0" role="button" aria-label="pkexec, setuid root">
+        <rect x="370" y="60" width="260" height="74" rx="6"/>
+        <text x="386" y="90">pkexec</text>
+        <text class="sub" x="386" y="114">/usr/bin/pkexec · setuid root</text>
+      </g>
+      <g class="node" data-id="polkitd" tabindex="0" role="button" aria-label="polkitd, the polkit daemon">
+        <rect x="370" y="226" width="200" height="108" rx="6"/>
+        <text x="386" y="256">polkitd</text>
+        <text class="sub" x="386" y="280">the decider</text>
+        <text class="sub" x="386" y="300">rules · identities</text>
+        <text class="sub" x="386" y="320">agent registry</text>
+      </g>
+      <g class="node" data-id="helper" tabindex="0" role="button" aria-label="polkit-agent-helper-1, setuid root">
+        <rect x="370" y="416" width="200" height="80" rx="6"/>
+        <text x="386" y="446">polkit-agent-helper-1</text>
+        <text class="sub" x="386" y="470">runs PAM (setuid)</text>
+      </g>
+      <g class="node" data-id="target" tabindex="0" role="button" aria-label="Target command running as root">
+        <rect x="372" y="566" width="258" height="74" rx="6"/>
+        <text x="388" y="596">journalctl … (as root)</text>
+        <text class="sub" x="388" y="620">via /usr/bin/env KIRO_SESSION=…</text>
+      </g>
+
+      <g class="node" data-id="you" tabindex="0" role="button" aria-label="You, at the keyboard">
+        <rect x="710" y="70" width="260" height="74" rx="6"/>
+        <text x="726" y="100">You</text>
+        <text class="sub" x="726" y="124">screen + keyboard</text>
+      </g>
+      <g class="node ours" data-id="agent" tabindex="0" role="button" aria-label="Quickshell authentication agent, built in this session">
+        <rect x="710" y="226" width="260" height="108" rx="6"/>
+        <text x="726" y="256">Authentication agent</text>
+        <text class="sub" x="726" y="280">Quickshell · polkit/shell.qml</text>
+        <text class="sub" x="726" y="300">Omarchy look + Kiro pill</text>
+        <text class="sub" x="726" y="320">picks your identity</text>
+        <g class="badge"><rect x="916" y="216" width="46" height="18" rx="3"/><text x="923" y="229">OURS</text></g>
+      </g>
+      <g class="node ours" data-id="lib" tabindex="0" role="button" aria-label="libpolkit-agent-1, patched in this session">
+        <rect x="710" y="416" width="260" height="80" rx="6"/>
+        <text x="726" y="446">libpolkit-agent-1</text>
+        <text class="sub" x="726" y="470">inside Quickshell · Nix, patched</text>
+        <g class="badge"><rect x="916" y="406" width="46" height="18" rx="3"/><text x="923" y="419">OURS</text></g>
+      </g>
+
+      <text class="legend" x="700" y="560">yellow = this step's messages</text>
+      <text class="legend secret" x="700" y="580">red = carries your password</text>
+      <text class="legend" x="700" y="600">dashed outlines = who runs it</text>
+    </svg>
+
+    <aside aria-live="polite" id="panel"></aside>
+  </div>
+
+  <section>
+    <h2>The three ideas that make it click</h2>
+    <div class="cards">
+      <div class="card key"><h3>1. Asking isn't deciding</h3>
+        <p><code>pkexec</code> is setuid root, so it <em>could</em> just run anything. It's written to ask <b>polkitd</b> first and obey the answer.
+           polkitd is the only thing that decides. It goes by rules: for <code>pkexec</code> on Ubuntu the rule is "an admin must type their password".</p></div>
+      <div class="card key"><h3>2. The agent is only a messenger</h3>
+        <p>polkitd runs as a system service and can't draw on your screen. So each desktop session registers one <b>authentication agent</b>, the program that draws the password dialog.
+           The agent never tells polkitd "approved". It passes your password to a root helper, and <b>the helper</b> reports to polkitd.
+           That's why a fake or buggy agent can't grant root: polkitd only accepts the result from a uid-0 caller holding the request's cookie.</p></div>
+      <div class="card key"><h3>3. The label rides along in the command</h3>
+        <p>polkit has no slot for "who asked". It does put the full command line into the dialog's message.
+           So the shim adds <code>/usr/bin/env KIRO_SESSION=&lt;title&gt;/&lt;id&gt;</code> in front of the real command, and the agent turns that back into the purple Kiro pill.
+           <code>env</code> sets that variable for the root command, which ignores it.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>What went wrong along the way</h2>
+    <div class="cards">
+      <div class="card bug"><h3>Helper not found</h3>
+        <p>Nix builds <code>libpolkit-agent-1</code> for NixOS, where the helper is at <code>/run/wrappers/bin/…</code>. On Ubuntu it's at <code>/usr/lib/polkit-1/…</code>, so the new agent couldn't check any password.
+           Fixed by the <code>polkitHost</code> override in <code>nix-env/flake.nix</code>, which rebuilds the library (and Quickshell) with Ubuntu's path.</p>
+        <button type="button" data-goto="9">Show this step</button></div>
+      <div class="card bug"><h3>Right password, wrong account</h3>
+        <p>polkitd offers <em>every</em> admin it might accept: here, all members of group <code>sudo</code> (say <code>admin</code>, <code>you</code>). Quickshell picks the first, so PAM checked your password against <code>admin</code>.
+           The agent now selects <code>$USER</code> as soon as a request arrives.</p>
+        <button type="button" data-goto="4">Show this step</button></div>
+      <div class="card bug"><h3>The label is advisory</h3>
+        <p>The shim only works because <code>~/.config/kiro/bin</code> comes first on <code>PATH</code> in agent shells. An agent calling <code>/usr/bin/pkexec</code> directly gets no pill, and a session can retitle itself.
+           A label that can't be faked would need the agent to see polkit's <code>polkit.subject-pid</code>, which Quickshell doesn't expose yet.</p>
+        <button type="button" data-goto="1">Show this step</button></div>
+    </div>
+  </section>
+</main>
+
+<footer>Generated for <code>~/.config/hypr-nix/polkit/</code> · Ubuntu polkit 124 (polkitd, pkexec, helper) · Nix polkit 127 (libpolkit-agent-1, patched) · Quickshell 0.3.2.</footer>
+
+<script>
+const NODES = {
+  kiro: { name: "Kiro agent shell", kind: "your user · unprivileged",
+    what: "Every command a Kiro agent runs goes through a fresh <code>zsh -c</code> (or bash) shell. Kiro sets <code>KIRO_SESSION_ID</code> in its environment, e.g. <code>sess_eccc8575-…</code>.",
+    where: "Spawned by kiro-cli's agent server. Reads <code>~/.zshenv</code> → <code>~/.config/shell/env</code> on startup.",
+    ours: "<code>~/.config/shell/env</code> now puts <code>~/.config/kiro/bin</code> first on <code>PATH</code>, but only when <code>KIRO_SESSION_ID</code> is set. Your own terminals are unchanged." },
+  shim: { name: "pkexec shim", kind: "your user · unprivileged · ours",
+    what: "A small bash script named <code>pkexec</code>, so agent shells find it before the real one. It looks up the session's title in <code>~/.kiro/sessions/*/&lt;id&gt;/session.json</code>, then runs<br><code>/usr/bin/pkexec /usr/bin/env KIRO_SESSION=Title_Words/eccc8575 /usr/bin/journalctl …</code>",
+    where: "<code>~/.config/kiro/bin/pkexec</code>",
+    ours: "Written in this session. With no <code>KIRO_SESSION_ID</code>, <code>--help</code>/<code>--version</code>, no command, or an unknown command, it passes everything straight to the real pkexec." },
+  pkexec: { name: "pkexec", kind: "setuid root · stock Ubuntu",
+    what: "The polkit version of <code>sudo</code>. The setuid bit means it starts as root no matter who launched it. Before running anything, it asks polkitd whether the calling process may perform the action <code>org.freedesktop.policykit.exec</code>, and sends along details like the command line. Then it waits.",
+    where: "<code>/usr/bin/pkexec</code> (polkit 124). Talks to polkitd over the <b>system</b> D-Bus.",
+    ours: null },
+  polkitd: { name: "polkitd", kind: "system daemon · stock Ubuntu",
+    what: "Makes the decision. For each request it:<br>• finds the rule for the action (pkexec: admin password required)<br>• works out who counts as an admin (Ubuntu: group <code>sudo</code>)<br>• builds the message <i>“Authentication is needed to run `CMD' as the super user”</i><br>• creates a one-time <b>cookie</b><br>• asks the agent registered for the requester's login session to authenticate someone.<br>polkitd never sees your password.",
+    where: "<code>/usr/lib/polkit-1/polkitd</code>, on the system D-Bus. Rules live in <code>/usr/share/polkit-1/</code> and <code>/etc/polkit-1/rules.d/</code>.",
+    ours: null },
+  helper: { name: "polkit-agent-helper-1", kind: "setuid root · stock Ubuntu",
+    what: "Checks the password. The agent starts it with a username and the cookie, and it runs PAM (the same password check as login and sudo, via <code>pam_unix</code>). It forwards PAM's questions to the agent over a pipe (“Password:”) and reads back your answer. If PAM says yes, the helper itself tells polkitd <code>AuthenticationAgentResponse2(uid, cookie)</code>. polkitd only accepts that call from root, which is why the helper is setuid root and the agent is not.",
+    where: "<code>/usr/lib/polkit-1/polkit-agent-helper-1</code>. Failures show up in the journal as <code>pam_unix(polkit-1:auth): authentication failure … user=…</code>",
+    ours: null },
+  target: { name: "The command, as root", kind: "root",
+    what: "Once polkitd says yes, pkexec replaces itself with the command, now running as root with a clean environment. Here that's <code>/usr/bin/env</code>, which sets <code>KIRO_SESSION=…</code> (nothing reads it) and then runs <code>journalctl</code>.",
+    where: "Same process ID as pkexec. The journal logs <code>pkexec: … [COMMAND=/usr/bin/env KIRO_SESSION=…]</code>.",
+    ours: "Side effect of the shim: polkit sees <code>/usr/bin/env</code> as the program. That's harmless today, but a polkit rule matching a specific program would no longer match." },
+  you: { name: "You", kind: "the human",
+    what: "Polkit exists so a person confirms privileged actions. The dialog shows <i>what</i> will run and, with this setup, <i>which Kiro session</i> asked. Escape cancels: pkexec then fails with “Request dismissed”.",
+    where: "Hyprland session (logind session 41).",
+    ours: null },
+  agent: { name: "Authentication agent (Quickshell)", kind: "your user · ours",
+    what: "The program that draws the password dialog. At startup it calls polkitd's <code>RegisterAuthenticationAgent</code> for your login session. polkitd allows <b>one</b> agent per session, so it replaces hyprpolkitagent. On each request it:<br>• selects your own account from the admin list<br>• parses the message: strips <code>/usr/bin/env KIRO_SESSION=…</code> into the purple pill and shows the rest as “Authorize running '…'”<br>• collects the password and hands it to libpolkit-agent-1.",
+    where: "<code>~/.config/hypr-nix/polkit/shell.qml</code>, started from <code>hypr-nix/hyprland.lua</code> autostart as <code>quickshell -p …/polkit/shell.qml</code>.",
+    ours: "A trimmed copy of Omarchy 4's <code>PolkitAgent.qml</code> in Tokyo Night colours, without fingerprint mode, plus the Kiro pill and the own-account fix. Fallback: <code>~/.nix-profile/libexec/hyprpolkitagent</code>." },
+  lib: { name: "libpolkit-agent-1", kind: "library inside Quickshell · Nix · patched",
+    what: "polkit's client library for agents. Quickshell's Polkit service uses it to receive requests and to start <code>polkit-agent-helper-1</code>, writing the cookie and then your password into the helper's input.",
+    where: "Nix store, linked into <code>~/.nix-profile/bin/quickshell</code>. The helper's path is fixed when the library is built.",
+    ours: "nixpkgs builds it for NixOS (<code>/run/wrappers/bin/…</code>). The <code>polkitHost</code> override in <code>nix-env/flake.nix</code> rebuilds it with Ubuntu's <code>/usr/lib/polkit-1/…</code>. Cost: polkit and Quickshell build from source on upgrades." },
+};
+
+// Each step: which boxes and arrows light up, plus the story.
+const STEPS = [
+  { title: "0 · Before anything: the agent registers",
+    nodes: ["agent", "polkitd"], arrows: [],
+    text: "At login, Hyprland starts the Quickshell agent. It tells polkitd: “I'm the authentication agent for logind session 41.” Every pkexec, from any terminal or Kiro session in this desktop session, will route its password prompt here." },
+  { title: "1 · A Kiro agent runs pkexec",
+    nodes: ["kiro", "shim"], arrows: ["kiro-shim"],
+    text: "The agent's shell looks up <code>pkexec</code> on <code>PATH</code>. Because <code>KIRO_SESSION_ID</code> is set, <code>~/.config/kiro/bin</code> comes first, so it runs the shim instead of <code>/usr/bin/pkexec</code>." },
+  { title: "2 · The shim adds the label",
+    nodes: ["shim", "pkexec"], arrows: ["shim-pkexec"],
+    text: "The shim reads the session title, makes it safe (spaces become <code>_</code>, odd characters dropped), and runs the real pkexec with the command wrapped as <code>/usr/bin/env KIRO_SESSION=Show_Kiro_Session_in_Prompt/eccc8575 /usr/bin/journalctl …</code>." },
+  { title: "3 · pkexec asks polkitd",
+    nodes: ["pkexec", "polkitd"], arrows: ["pkexec-polkitd"],
+    text: "pkexec is already root, but by design it only proceeds if polkitd agrees. It sends <code>CheckAuthorization</code>: action <code>org.freedesktop.policykit.exec</code>, plus details including the full command line. Then it blocks." },
+  { title: "4 · polkitd hands the request to your agent",
+    nodes: ["polkitd", "agent"], arrows: ["polkitd-agent"],
+    text: "The rule says an admin must authenticate. polkitd builds the message (“…to run `/usr/bin/env KIRO_SESSION=… journalctl …' as the super user”), a one-time cookie, and the list of acceptable accounts (say <code>admin</code>, <code>you</code>: everyone in <code>sudo</code>). It calls <code>BeginAuthentication</code> on the agent for this session.<br><br><b>Bug we hit:</b> Quickshell picked the first account, <code>admin</code>. The agent now switches to <code>$USER</code> here." },
+  { title: "5 · The dialog appears",
+    nodes: ["agent", "you"], arrows: ["polkitd-agent", "agent-you"],
+    text: "The agent pulls the label back out of the message. The purple pill reads <i>Kiro · Show Kiro Session in Prompt · eccc8575</i>, and the line below reads <i>Authorize running '/usr/bin/journalctl …'</i>. Keyboard focus is grabbed, so keystrokes can't go elsewhere." },
+  { title: "6 · You type your password",
+    nodes: ["you", "agent"], arrows: ["you-agent"],
+    text: "Typed characters stay in the agent's memory and are shown as dots. Escape here cancels the whole request, and pkexec exits with “Request dismissed”." },
+  { title: "7 · The agent passes it to the library",
+    nodes: ["agent", "lib"], arrows: ["agent-lib"],
+    text: "On Enter, the dialog calls <code>flow.submit(password)</code>. Quickshell passes it to libpolkit-agent-1's authentication session. The agent itself doesn't check it." },
+  { title: "8 · The library starts the root helper",
+    nodes: ["lib", "helper"], arrows: ["lib-helper"],
+    text: "The library starts <code>polkit-agent-helper-1 you</code>, writes the cookie into its input, answers its “Password:” prompt with your password, and waits for SUCCESS or FAILURE." },
+  { title: "9 · The helper checks with PAM",
+    nodes: ["helper", "lib"], arrows: ["lib-helper"],
+    text: "Running as root, the helper asks PAM whether this is your password: the same check login and sudo use.<br><br><b>Bug we hit:</b> the Nix library looked for the helper at the NixOS path and found nothing, so no password could ever pass. The flake override fixes the path." },
+  { title: "10 · The helper reports to polkitd",
+    nodes: ["helper", "polkitd"], arrows: ["helper-polkitd"],
+    text: "On success, the <b>helper</b> (not the agent) calls <code>AuthenticationAgentResponse2(uid, cookie)</code>. polkitd checks that the caller is root and that the cookie matches the pending request. This is what stops a malicious agent from just claiming “approved”." },
+  { title: "11 · polkitd says yes",
+    nodes: ["polkitd", "pkexec"], arrows: ["polkitd-pkexec"],
+    text: "polkitd answers pkexec's waiting <code>CheckAuthorization</code>: authorized. The agent's dialog sees “succeeded” and closes." },
+  { title: "12 · The command runs as root",
+    nodes: ["pkexec", "target"], arrows: ["pkexec-target"],
+    text: "pkexec replaces itself with <code>/usr/bin/env KIRO_SESSION=… /usr/bin/journalctl …</code> as root. <code>env</code> sets the unused variable and runs journalctl, whose output flows back to the Kiro agent's shell." },
+];
+
+const svg = document.getElementById("diagram");
+const panel = document.getElementById("panel");
+const stepcount = document.getElementById("stepcount");
+const nodeEls = [...svg.querySelectorAll(".node")];
+const arrowEls = [...svg.querySelectorAll(".arrow")];
+let step = -1, timer = null;
+
+function nodePanel(id) {
+  const n = NODES[id];
+  return `<p class="kind">${n.kind}</p><h2>${n.name}</h2><p>${n.what}</p>
+    <dl><dt>Where</dt><dd>${n.where}</dd></dl>
+    ${n.ours ? `<div class="ours-note"><dt>What we changed</dt><dd>${n.ours}</dd></div>` : ""}`;
+}
+
+function clearHighlights() {
+  nodeEls.forEach(n => n.classList.remove("active", "dimmed", "selected"));
+  arrowEls.forEach(a => a.classList.remove("active"));
+  svg.querySelectorAll(".alabel").forEach(l => l.classList.remove("active"));
+}
+
+function showStep(i) {
+  step = i;
+  clearHighlights();
+  const s = STEPS[i];
+  nodeEls.forEach(n => n.classList.toggle(s.nodes.includes(n.dataset.id) ? "active" : "dimmed", true));
+  s.arrows.forEach(a => {
+    document.getElementById("a-" + a).classList.add("active");
+    svg.querySelectorAll(`[id^="l-${a}"]`).forEach(l => l.classList.add("active"));
+  });
+  panel.innerHTML = `<p class="kind">Step ${i} of ${STEPS.length - 1}</p><h2>${s.title.replace(/^\d+ · /, "")}</h2><p>${s.text}</p>
+    <p style="color:var(--dim);font-size:.85rem">Click a lit box for its details.</p>`;
+  stepcount.textContent = `Step ${i} / ${STEPS.length - 1}`;
+}
+
+function showOverview() {
+  step = -1; stopPlay(); clearHighlights();
+  panel.innerHTML = `<p class="kind">Overview</p><h2>Three groups of programs</h2>
+    <p><b style="color:var(--accent)">Left</b>: the Kiro agent's shell, which wants to run something as root.<br>
+       <b style="color:var(--red)">Middle</b>: root-owned pieces. <code>pkexec</code> asks, <code>polkitd</code> decides, and the helper checks passwords.<br>
+       <b style="color:var(--green)">Right</b>: your desktop. The authentication agent draws the dialog and collects the password, but has no power of its own.</p>
+    <p>Press <b>Next ▶</b> to follow one <code>pkexec journalctl</code> through all 12 steps, or click any box.</p>`;
+  stepcount.textContent = "";
+}
+
+function selectNode(id) {
+  nodeEls.forEach(n => n.classList.toggle("selected", n.dataset.id === id));
+  panel.innerHTML = nodePanel(id) +
+    (step >= 0 ? `<p style="margin-top:14px"><button type="button" id="back">← Back to step ${step}</button></p>` : "");
+  const back = document.getElementById("back");
+  if (back) back.onclick = () => showStep(step);
+}
+
+function stopPlay() { clearInterval(timer); timer = null; playBtn.setAttribute("aria-pressed", "false"); playBtn.textContent = "▶ Play"; }
+
+nodeEls.forEach(n => {
+  n.addEventListener("click", () => selectNode(n.dataset.id));
+  n.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectNode(n.dataset.id); } });
+});
+document.getElementById("next").onclick = () => { stopPlay(); showStep(Math.min(step + 1, STEPS.length - 1)); };
+document.getElementById("prev").onclick = () => { stopPlay(); step <= 0 ? showOverview() : showStep(step - 1); };
+document.getElementById("reset").onclick = showOverview;
+const playBtn = document.getElementById("play");
+playBtn.onclick = () => {
+  if (timer) return stopPlay();
+  playBtn.setAttribute("aria-pressed", "true"); playBtn.textContent = "⏸ Pause";
+  if (step >= STEPS.length - 1) step = -1;
+  showStep(step + 1);
+  timer = setInterval(() => step >= STEPS.length - 1 ? stopPlay() : showStep(step + 1), 4500);
+};
+const oursBtn = document.getElementById("ours");
+oursBtn.onclick = () => {
+  const on = oursBtn.getAttribute("aria-pressed") !== "true";
+  oursBtn.setAttribute("aria-pressed", String(on));
+  svg.classList.toggle("badges-on", on); svg.classList.toggle("badges-off", !on);
+};
+document.querySelectorAll("[data-goto]").forEach(b => b.onclick = () => {
+  stopPlay(); showStep(+b.dataset.goto); svg.scrollIntoView({ behavior: "smooth", block: "start" });
+});
+document.addEventListener("keydown", e => {
+  if (e.target.closest("button, .node")) return;
+  if (e.key === "ArrowRight") document.getElementById("next").click();
+  if (e.key === "ArrowLeft") document.getElementById("prev").click();
+});
+// Theme: ?theme=<name> wins, then the last choice, then Catppuccin Latte.
+const themeSel = document.getElementById("theme");
+const themes = [...themeSel.options].map(o => o.value);
+function setTheme(t) {
+  if (!themes.includes(t)) t = "catppuccin-latte";
+  document.documentElement.dataset.theme = t; themeSel.value = t;
+  try { localStorage.setItem("polkit-arch-theme", t); } catch {}
+}
+themeSel.onchange = () => setTheme(themeSel.value);
+document.addEventListener("keydown", e => {
+  if (e.key !== "t" || e.ctrlKey || e.metaKey || e.altKey || e.target.closest("select, input, textarea")) return;
+  setTheme(themes[(themes.indexOf(themeSel.value) + 1) % themes.length]);
+});
+let saved = null; try { saved = localStorage.getItem("polkit-arch-theme"); } catch {}
+setTheme(new URLSearchParams(location.search).get("theme") || saved);
+showOverview();
+</script>
+</body>
+</html>

@@ -1,0 +1,58 @@
+From 1cbddcd063f169d2b02f6c1da876d94f68065180 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Thu, 26 Nov 2026 10:36:20 +0000
+Subject: [PATCH 1/2] tiles: tile_add side=left|right
+
+---
+ README.md                | 3 ++-
+ src/tiles_controller.cpp | 6 ++++--
+ 2 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/README.md b/README.md
+index 2bba47d..5dbd1e5 100644
+--- a/README.md
++++ b/README.md
+@@ -728,7 +728,8 @@ Fullscreen and maximize stay inside the owning tile. Special workspaces and
+ pinned windows retain monitor-wide behavior.
+ 
+ `tile_add({ workspace = "name:dev", width = "40%" })` can use a hidden workspace
+-already on that monitor. The new width comes from the focused tile. Resize accepts
++already on that monitor. `side = "left"` places the new tile left of the focused tile
++(default `"right"`). The new width comes from the focused tile. Resize accepts
+ either `width` or `delta`, with an optional `neighbor = "left"` or `"right"`;
+ percentages refer to the physical monitor's logical width. Tile boundaries have
+ no persistent divider line. Drag a boundary to
+diff --git a/src/tiles_controller.cpp b/src/tiles_controller.cpp
+index 2af23f4..abadd7a 100644
+--- a/src/tiles_controller.cpp
++++ b/src/tiles_controller.cpp
+@@ -1655,7 +1655,7 @@ SDispatchResult TilesController::dispatch(const std::string& action, const std::
+             else return {.success=false,.error="invalid or duplicate tile argument"};
+         }
+     }
+-    for (const auto& [k,v] : fields) if (!((action=="tile_add" && (k=="workspace"||k=="width")) || (action=="tile_resize" && (k=="width"||k=="delta"||k=="neighbor")) || ((action=="tile_focus"||action=="tile_move_window") && k=="direction"))) return {.success=false,.error="unknown tile argument: "+k};
++    for (const auto& [k,v] : fields) if (!((action=="tile_add" && (k=="workspace"||k=="width"||k=="side")) || (action=="tile_resize" && (k=="width"||k=="delta"||k=="neighbor")) || ((action=="tile_focus"||action=="tile_move_window") && k=="direction"))) return {.success=false,.error="unknown tile argument: "+k};
+     auto draft=o->model;
+     tiles::Result result;
+     PHLWORKSPACE pendingWorkspace; // native state stores weak refs; retain through publication
+@@ -1663,6 +1663,8 @@ SDispatchResult TilesController::dispatch(const std::string& action, const std::
+         if (draft.state().tiles.size() >= tiles::maxTiles) return {.success=false,.error="at most three tiles per monitor"};
+         std::optional<double> width;
+         if (fields.contains("width")) { auto n = tiles::length(fields["width"], mon->m_size.x); if (!n) return {.success=false,.error=n.error()}; width=*n; }
++        bool before = false;
++        if (fields.contains("side")) { if (fields["side"]=="left") before=true; else if (fields["side"]!="right") return {.success=false,.error="side must be left or right"}; }
+         PHLWORKSPACE ws;
+         if (fields.contains("workspace")) {
+             const auto target = State::Workspace::resolver()->getWorkspaceTargetFromString(fields["workspace"], mon);
+@@ -1671,7 +1673,7 @@ SDispatchResult TilesController::dispatch(const std::string& action, const std::
+             if (!ws) ws = createWorkspace(target, mon, true);
+         } else ws = m->fresh(mon);
+         if (!ws || ws->m_monitor != mon || ws->visible()) return {.success=false,.error="tile_add requires an unpresented workspace on this monitor"};
+-        result = draft.add(workspaceKey(ws), width);
++        result = draft.add(workspaceKey(ws), width, before);
+         pendingWorkspace = ws;
+     } else if (action == "tile_remove") result = draft.remove();
+     else if (action == "tile_resize") {
+-- 
+2.56.0
+

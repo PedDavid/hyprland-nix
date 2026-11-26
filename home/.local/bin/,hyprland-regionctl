@@ -1,0 +1,500 @@
+#!/usr/bin/env bash
+# Workspace regions on one monitor via Hymission workspace tiles: a persistent
+# sidebar tile (workspaces "sidebar:N") on the LEFT, plus a presenter mode that
+# splits the screen into [sidebar | presenter | aside] with the presenter
+# region's workspace tiling only inside a 1920x1080 box centred on screen
+# (SUPER+ENTER, SUPER+F etc. all land in the box), outlined via the bar; the share picker's "(Region) main" then shares exactly
+# that box (see ,share-region). Driven from the SUPER+SPACE menu
+# (hypr-nix/quickshell/shell.qml menuActions) and from hyprland.lua, which runs
+# `init` on every config load (reloads reset Hymission's options and tiles).
+#
+#   regionctl init                     add the sidebar if it should be there
+#   regionctl status                   state + tiles as JSON
+#   regionctl sidebar show|hide|toggle
+#   regionctl presenter enter|exit|toggle
+#   regionctl region                   presenter box as <monitor>@x,y,w,h (exit 1 if off)
+#   regionctl strip add|remove|toggle|retile   float windows into the strip under the box
+#   regionctl focus main|sidebar
+#   regionctl move main|sidebar        move the focused window to that region
+#   regionctl fullscreen region|true   toggle in-region / whole-monitor fullscreen
+#   regionctl reset                    drop the sidebar tile + all state
+#
+# Removing a tile never closes windows: Hymission just hides its workspace.
+# Needs the locally patched Hymission (tile_add side=left), see nix-env.
+# State: $XDG_RUNTIME_DIR/hypr-regionctl/state.json (gone after logout, so no
+# stale tile/window ids survive a Hyprland restart).
+set -euo pipefail
+
+# Launched from Hyprland/Quickshell, which carry nixGL's env; host jq/flock
+# must not see it (same list as hyprland.lua's `host`).
+unset LD_LIBRARY_PATH LIBGL_DRIVERS_PATH LIBVA_DRIVERS_PATH GBM_BACKENDS_PATH __EGL_VENDOR_LIBRARY_FILENAMES
+
+JQ=/usr/bin/jq
+SIDEBAR_WS=sidebar:1 # the first sidebar workspace; more are "sidebar:2", "sidebar:3", ...
+SIDEBAR_RE='^sidebar:[0-9]+$' # any sidebar workspace (same rule as hyprland.lua's regions)
+is_sidebar_ws() { [[ ${1:-} =~ $SIDEBAR_RE ]]; }
+SIDEBAR_PCT=${REGIONCTL_SIDEBAR_PCT:-20}           # default sidebar width, % of monitor
+MIN_MONITOR_WIDTH=${REGIONCTL_MIN_MONITOR_WIDTH:-2560} # logical px; no sidebar on smaller (e.g. laptop panel)
+MIN_SIDEBAR=${REGIONCTL_MIN_SIDEBAR:-480}           # presenter refuses to squeeze the sidebar below this
+# Presenter box in physical pixels (what the share captures); divided by the
+# monitor scale for layout.
+PRESENT_W=${REGIONCTL_PRESENT_W:-1920}
+PRESENT_H=${REGIONCTL_PRESENT_H:-1080}
+QS=("$HOME/.nix-profile/bin/qs" -p "$HOME/.config/hypr-nix/quickshell/shell.qml")
+
+DIR=${XDG_RUNTIME_DIR:-/tmp}/hypr-regionctl
+STATE=$DIR/state.json
+# Read by ,share-region (and by the bar on startup); the bar is also told live
+# over IPC (`presenter set/clear`).
+REGION_FILE=${XDG_RUNTIME_DIR:-/tmp}/presenter-region
+mkdir -p "$DIR"
+
+die() { notify-send -u normal "Regions" "$*" 2>/dev/null || true; echo "regionctl: $*" >&2; exit 1; }
+info() { notify-send -u low "Regions" "$*" 2>/dev/null || true; echo "$*"; }
+
+# One invocation at a time (menu double-clicks, init racing a menu action).
+exec 9>"$DIR/lock"
+/usr/bin/flock -w 5 9 || die "another regionctl is still running"
+
+# --- state ---------------------------------------------------------------
+state() { [[ -s $STATE ]] && cat "$STATE" || echo '{}'; }
+state_set() { # jq filter, applied atomically
+  local tmp; tmp=$(mktemp "$DIR/state.XXXXXX")
+  state | $JQ "$@" >"$tmp" && mv -f "$tmp" "$STATE"
+}
+
+# --- compositor ----------------------------------------------------------
+ev() { # run Lua in Hyprland; plugin errors come back as non-zero + message
+  local out
+  if ! out=$(hyprctl eval "$1" 2>&1) || [[ $out == error:* ]]; then
+    echo "${out#error: }"; return 1
+  fi
+}
+tiles() { hyprctl -j hymission-tiles-state; }
+plugin_loaded() { hyprctl plugin list 2>/dev/null | grep -q '^Plugin hymission '; }
+active_window() { hyprctl -j activewindow | $JQ -r '.address // empty'; }
+focus_ws() { ev "hl.dispatch(hl.dsp.focus({ workspace = \"$1\" }))" >/dev/null; }
+focus_window() { [[ -n ${1:-} ]] && ev "hl.dispatch(hl.dsp.focus({ window = \"address:$1\" }))" >/dev/null || true; }
+window_exists() { [[ -n ${1:-} ]] && hyprctl -j clients | $JQ -e --arg a "$1" 'any(.[]; .address == $a)' >/dev/null; }
+
+# Logical size + reserved height of a monitor, as "w h reservedH".
+monitor_geom() {
+  hyprctl -j monitors | $JQ -r --arg m "$1" '.[] | select(.name == $m) |
+    (if (.transform % 2) == 1 then [.height, .width] else [.width, .height] end) as $wh |
+    "\(($wh[0] / .scale) | round) \(($wh[1] / .scale) | round) \(.reserved[1] + .reserved[3])"'
+}
+
+# The monitor the sidebar lives on: wherever it is now, else the widest
+# monitor (by logical width) that's at least MIN_MONITOR_WIDTH.
+target_monitor() {
+  local t; t=$(tiles | $JQ -r --arg re "$SIDEBAR_RE" '[.tiles[] | select(.activeWorkspace.name | test($re))][0].monitor // empty')
+  [[ -n $t ]] && { echo "$t"; return; }
+  hyprctl -j monitors | $JQ -r --argjson min "$MIN_MONITOR_WIDTH" '
+    map(select(.disabled | not) | . + { lw: ((if (.transform % 2) == 1 then .height else .width end) / .scale) })
+    | map(select(.lw >= $min)) | max_by(.lw) | .name // empty'
+}
+# Tile JSON on monitor $1: `sidebar_tile` / `main_tile` (largest non-sidebar).
+# The sidebar tile is whichever shows a sidebar workspace (it may be any of them).
+sidebar_tile() { tiles | $JQ -c --arg m "$1" --arg re "$SIDEBAR_RE" '[.tiles[] | select(.monitor == $m and (.activeWorkspace.name | test($re)))][0] // empty'; }
+main_tile() { tiles | $JQ -c --arg m "$1" --arg re "$SIDEBAR_RE" '[.tiles[] | select(.monitor == $m and (.activeWorkspace.name | test($re) | not))] | max_by(.width) // empty'; }
+ws_exists() { hyprctl -j workspaces | $JQ -e --arg n "$1" 'any(.[]; .name == $n)' >/dev/null; }
+tile_count() { tiles | $JQ --arg m "$1" '[.tiles[] | select(.monitor == $m)] | length'; }
+field() { $JQ -r "$1" <<<"$2"; }
+
+wait_enabled() { # config reloads apply plugin options a moment after `init` starts
+  for _ in $(seq 30); do
+    [[ $(tiles | $JQ -r .enabled) == true ]] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+require_tiles() {
+  plugin_loaded || die "Hymission isn't loaded"
+  wait_enabled || die "Hymission tiles are disabled (tiles_enabled = 0)"
+}
+
+# --- sidebar ---------------------------------------------------------------
+sidebar_show() { # $1 = width px (optional)
+  local mon prev main w geom mw
+  mon=$(target_monitor); [[ -n $mon ]] || { echo "no monitor wide enough for a sidebar"; return 0; }
+  geom=$(monitor_geom "$mon"); mw=${geom%% *}
+  w=${1:-$(state | $JQ -r '.sidebar_width // empty')}
+  [[ -n $w ]] || w=$(( mw * SIDEBAR_PCT / 100 ))
+  prev=$(active_window)
+  ev "hl.dispatch(hl.dsp.focus({ monitor = \"$mon\" }))" >/dev/null
+  if [[ -n $(sidebar_tile "$mon") ]]; then
+    (( $(tile_count "$mon") > 1 )) && return 0
+    # The only tile shows the sidebar workspace (e.g. it was viewed while tiles
+    # were off). tile_add needs it hidden: put the main region back on a
+    # numbered workspace first.
+    focus_ws previous
+    is_sidebar_ws "$(hyprctl -j activeworkspace | $JQ -r .name)" && focus_ws 1 || true
+  fi
+  main=$(main_tile "$mon")
+  [[ -n $main ]] || die "no tile on $mon"
+  focus_ws "$(field .activeWorkspace.selector "$main")"
+  local err
+  # Bring back the sidebar workspace it showed when hidden, if it still exists.
+  local sws; sws=$(state | $JQ -r '.sidebar_ws // empty')
+  is_sidebar_ws "$sws" && ws_exists "$sws" || sws=$SIDEBAR_WS
+  err=$(ev "hl.plugin.hymission.tile_add({ workspace = \"name:$sws\", width = \"${w}px\", side = \"left\" })") ||
+    die "couldn't add the sidebar: $err"
+  state_set '.sidebar_hidden = false'
+  # tile_add focuses the new tile; give focus back.
+  if window_exists "$prev"; then focus_window "$prev"; else focus_ws "$(field .activeWorkspace.selector "$(main_tile "$mon")")"; fi
+}
+
+sidebar_hide() {
+  local mon side prev err
+  mon=$(target_monitor); [[ -n $mon ]] || return 0
+  side=$(sidebar_tile "$mon")
+  if [[ -z $side ]]; then state_set '.sidebar_hidden = true'; return 0; fi
+  prev=$(active_window)
+  state_set --argjson w "$(field '.width | round' "$side")" --arg ws "$(field .activeWorkspace.name "$side")" \
+    '.sidebar_width = $w | .sidebar_ws = $ws'
+  focus_ws "$(field .activeWorkspace.selector "$side")"
+  err=$(ev 'hl.plugin.hymission.tile_remove()') || die "couldn't remove the sidebar: $err"
+  state_set '.sidebar_hidden = true'
+  # A window that was in the sidebar is hidden now; only refocus main ones.
+  if window_exists "$prev" && ! is_sidebar_ws "$(hyprctl -j clients | $JQ -r --arg a "$prev" '.[] | select(.address == $a) | .workspace.name')"; then
+    focus_window "$prev"
+  fi
+}
+
+# --- presenter -------------------------------------------------------------
+presenter_active() { [[ $(state | $JQ -r '.presenter != null') == true ]]; }
+
+opt_int() { hyprctl -j getoption "$1" | $JQ -r '.int // (.css | split(" ") | .[0] | tonumber)'; }
+# gaps_out as "top right bottom left"
+gaps_out() { hyprctl -j getoption general:gaps_out | $JQ -r '.css // "\(.int) \(.int) \(.int) \(.int)"'; }
+win_json() { hyprctl -j clients | $JQ -c --arg a "$1" '.[] | select(.address == $a)'; }
+qs_presenter() { "${QS[@]}" ipc call presenter "$@" >/dev/null 2>&1 || true; }
+# Workspace gap rule so the presenting workspace's *tiled* windows (new
+# terminals, etc.) use the column right of the box instead of hiding under it.
+# A rule only takes effect on the next relayout; callers trigger one (floating
+# or un-floating a window does). $1 workspace, $2..$5 top right bottom left.
+ws_gaps() {
+  ev "hl.workspace_rule({ workspace = \"$1\", gaps_out = { top = $2, right = $3, bottom = $4, left = $5 } })" >/dev/null
+}
+
+# Relayout the focused tile so a changed workspace gap rule takes effect: a
+# 1px tile resize and back (Hymission recomputes the layout on each). Without
+# a second tile there's nothing to resize, so tile+re-float a window instead.
+relayout() {
+  if ev 'hl.plugin.hymission.tile_resize({ delta = "+1px" })' >/dev/null; then
+    ev 'hl.plugin.hymission.tile_resize({ delta = "-1px" })' >/dev/null || true
+  elif [[ -n $(active_window) ]]; then
+    ev 'hl.dispatch(hl.dsp.window.float({ action = "toggle" }))' >/dev/null || true
+    ev 'hl.dispatch(hl.dsp.window.float({ action = "toggle" }))' >/dev/null || true
+  fi
+}
+
+# Presenter mode: three regions, the shared box exactly centred on screen.
+#   [ sidebar | presenter (box + gaps) | aside ]
+# The middle tile is the main region's workspace with gaps that shrink its
+# tiling area to the 1920x1080 box (SUPER+ENTER, splits, SUPER+F all stay in
+# the box). Aside is a new right tile showing the next sidebar workspace.
+presenter_enter() {
+  presenter_active && { info "Presenter mode is already on"; return 0; }
+  local mon main mainws mjson mx my mw mh scale rt rb gt gr gb gl border bw bh pw sw aw side prev
+  mon=$(target_monitor); [[ -n $mon ]] || die "no monitor wide enough for presenter mode"
+  (( $(tile_count "$mon") <= 2 )) || die "Presenter mode needs a free tile (Hymission allows 3 per monitor)"
+  prev=$(active_window)
+  local sidebar_was_shown=true
+  if [[ -z $(sidebar_tile "$mon") ]]; then sidebar_was_shown=false; sidebar_show; fi
+  side=$(sidebar_tile "$mon"); [[ -n $side ]] || die "couldn't show the sidebar"
+  main=$(main_tile "$mon"); [[ -n $main ]] || die "no main region on $mon"
+  mainws=$(field .activeWorkspace.selector "$main")
+
+  mjson=$(hyprctl -j monitors | $JQ -c --arg m "$mon" '.[] | select(.name == $m)')
+  read -r mx my mh scale rt rb <<<"$($JQ -r '"\(.x) \(.y) \((.height / .scale) | round) \(.scale) \(.reserved[1]) \(.reserved[3])"' <<<"$mjson")"
+  mw=$(monitor_geom "$mon" | cut -d' ' -f1)
+  read -r gt gr gb gl <<<"$(gaps_out)"
+  border=$(opt_int general:border_size)
+  bw=$($JQ -n --argjson s "$scale" "($PRESENT_W / \$s) | round")
+  bh=$($JQ -n --argjson s "$scale" "($PRESENT_H / \$s) | round")
+  pw=$(( bw + 2 * border + gl + gr ))     # presenter tile: box + borders + outer gaps
+  sw=$(( (mw - pw) / 2 )); aw=$(( mw - pw - sw ))
+  (( sw >= MIN_SIDEBAR && aw >= MIN_SIDEBAR )) || die "monitor too narrow: a ${bw}px box leaves ${sw}px per side"
+  local gapb; gapb=$(( mh - rt - rb - gt - 2 * border - bh ))
+  (( gapb >= 0 )) || die "monitor too short for a ${bh}px box"
+
+  # Next sidebar workspace for the aside tile (one the sidebar isn't showing).
+  local sname sn aside_ws
+  sname=$(field .activeWorkspace.name "$side"); sn=${sname##*:}
+  [[ $sn =~ ^[0-9]+$ ]] || sn=1
+  aside_ws="sidebar:$(( sn + 1 ))"
+
+  state_set --argjson shown "$sidebar_was_shown" --argjson psw "$(field '.width | round' "$side")" \
+    --arg ws "$mainws" --argjson gaps "[$gt,$gr,$gb,$gl]" --argjson box "[$gt,$gr,$gapb,$gl]" \
+    '.presenter = { workspace: $ws, gaps: $gaps, box_gaps: $box,
+                    sidebar_was_shown: $shown, sidebar_width: $psw }'
+  # Gap rule first: the tile changes below relayout the workspace with it.
+  ws_gaps "$mainws" "$gt" "$gr" "$gapb" "$gl"
+  focus_ws "$mainws"
+  local err
+  err=$(ev "hl.plugin.hymission.tile_add({ workspace = \"name:$aside_ws\", width = \"${aw}px\", side = \"right\" })") || {
+    presenter_exit_inner; die "couldn't add the aside region: $err"; }
+  # tile_add focuses the new tile: remember it by id (its workspace may change).
+  local aside_id; aside_id=$(tiles | $JQ -r --arg m "$mon" '[.tiles[] | select(.monitor == $m and .focused)][0].id')
+  state_set --argjson id "$aside_id" '.presenter.aside_id = $id'
+  focus_ws "$(field .activeWorkspace.selector "$side")"
+  err=$(ev "hl.plugin.hymission.tile_resize({ width = \"${sw}px\", neighbor = \"right\" })") || {
+    presenter_exit_inner; die "couldn't resize the sidebar: $err"; }
+
+  main=$(main_tile "$mon")
+  local x y; x=$(( mx + $(field '.x | round' "$main") + gl + border )); y=$(( my + rt + gt + border ))
+  state_set --arg region "$mon@$x,$y,$bw,$bh" '.presenter.region = $region'
+  local tmp; tmp=$(mktemp "$DIR/region.XXXXXX"); echo "$mon@$x,$y,$bw,$bh" >"$tmp"; mv -f "$tmp" "$REGION_FILE"
+  qs_presenter set "$mon@$x,$y,$bw,$bh"
+  if window_exists "$prev"; then focus_window "$prev"; else focus_ws "$mainws"; fi
+  info "Presenter mode: ${PRESENT_W}x${PRESENT_H} at $x,$y (workspace $mainws), aside $aside_ws"
+}
+
+presenter_exit_inner() {
+  local snap ws mon side prev
+  snap=$(state | $JQ -c '.presenter // empty')
+  [[ -n $snap ]] || return 0
+  prev=$(active_window)
+  mon=$(target_monitor)
+  ws=$(field '.workspace // empty' "$snap")
+  [[ -z $ws ]] || ws_gaps "$ws" $(field '.gaps | map(tostring) | join(" ")' "$snap") || true
+  local e
+  while read -r e; do [[ -z $e ]] || strip_restore "$e"; done < <($JQ -c '.strip // [] | .[]' <<<"$snap")
+
+  # Snapshots from the earlier floating-window presenter carry .window: put
+  # that window back (unfloat or old geometry, old fullscreen state).
+  local win; win=$(field '.window // empty' "$snap")
+  if window_exists "$win"; then
+    wdsp "$win" fullscreen_state "internal = 0, client = 0" || true
+    if [[ $(field .floating "$snap") == true ]]; then
+      wdsp "$win" resize "x = $(field '.size[0]' "$snap"), y = $(field '.size[1]' "$snap"), relative = false" || true
+      wdsp "$win" move "x = $(field '.at[0]' "$snap"), y = $(field '.at[1]' "$snap"), relative = false" || true
+    elif [[ $(win_json "$win" | $JQ -r .floating) == true ]]; then
+      wdsp "$win" float 'action = "toggle"' || true
+    fi
+    local fsi fsc; fsi=$(field '.fullscreen // 0' "$snap"); fsc=$(field '.fullscreen_client // 0' "$snap")
+    [[ "$fsi$fsc" == 00 ]] || wdsp "$win" fullscreen_state "internal = $fsi, client = $fsc" || true
+    [[ -n $prev ]] || prev=$win
+  fi
+
+  # Remove the aside tile (its windows stay on its workspace, hidden).
+  local aid aside
+  aid=$(field '.aside_id // empty' "$snap")
+  if [[ -n $aid && -n $mon ]]; then
+    aside=$(tiles | $JQ -c --arg m "$mon" --argjson id "$aid" '[.tiles[] | select(.monitor == $m and .id == $id)][0] // empty')
+    if [[ -n $aside ]]; then
+      focus_ws "$(field .activeWorkspace.selector "$aside")"
+      ev 'hl.plugin.hymission.tile_remove()' >/dev/null || true
+    fi
+  fi
+  # Sidebar back to how it was.
+  side=$( [[ -n $mon ]] && sidebar_tile "$mon" || true)
+  if [[ -n $side ]]; then
+    if [[ $(field '.sidebar_was_shown // true' "$snap") == false ]]; then
+      state_set 'del(.presenter)'; sidebar_hide
+      state_set --argjson w "$(field .sidebar_width "$snap")" '.sidebar_width = $w'
+    elif [[ -n $(field '.sidebar_width // empty' "$snap") ]]; then
+      focus_ws "$(field .activeWorkspace.selector "$side")"
+      ev "hl.plugin.hymission.tile_resize({ width = \"$(field .sidebar_width "$snap")px\", neighbor = \"right\" })" >/dev/null || true
+    fi
+  fi
+  # Make sure the presenting workspace re-tiles with its normal gaps.
+  if [[ -n $ws && -n $mon && $(main_tile "$mon" | $JQ -r .activeWorkspace.selector) == "$ws" ]]; then
+    focus_ws "$ws"; relayout
+  fi
+  rm -f "$REGION_FILE"
+  qs_presenter clear
+  state_set 'del(.presenter)'
+  if window_exists "$prev"; then focus_window "$prev"; fi
+}
+
+presenter_exit() {
+  presenter_active || { info "Presenter mode is already off"; return 0; }
+  presenter_exit_inner
+  info "Presenter mode off"
+}
+
+# --- presenter strip ---------------------------------------------------------
+# The ~450px under the box can't be its own tile (tiles are full-height
+# columns), so strip windows float there, spread evenly side by side across
+# the box's width. Floating windows don't re-tile themselves: strip_layout
+# runs on every strip command and prunes windows that closed or left.
+# Every window dispatch names its window ({ window = "address:…" }) rather
+# than acting on the focused one: with follow_mouse, moving windows hands
+# focus to whatever is under the pointer mid-command.
+wdsp() { ev "hl.dispatch(hl.dsp.window.$2({ window = \"address:$1\"${3:+, $3} }))" >/dev/null; }
+
+strip_layout() {
+  local p region mon x y bw bh border gi gb mjson mbottom
+  p=$(state | $JQ -c '.presenter // empty'); [[ -n $p ]] || return 0
+  region=$(field .region "$p")
+  [[ $region =~ ^(.+)@(-?[0-9]+),(-?[0-9]+),([0-9]+),([0-9]+)$ ]] || return 0
+  mon=${BASH_REMATCH[1]}; x=${BASH_REMATCH[2]}; y=${BASH_REMATCH[3]}; bw=${BASH_REMATCH[4]}; bh=${BASH_REMATCH[5]}
+  border=$(opt_int general:border_size); gi=$(opt_int general:gaps_in)
+  gb=$(gaps_out | cut -d' ' -f3)
+  mjson=$(hyprctl -j monitors | $JQ -c --arg m "$mon" '.[] | select(.name == $m)')
+  mbottom=$($JQ -r '.y + ((.height / .scale) | round) - .reserved[3]' <<<"$mjson")
+  # Keep only strip windows that still exist, float, and sit on the
+  # presenter workspace (anything else was closed or taken out by hand).
+  local ws clients keep
+  ws=$(field .workspace "$p"); ws=${ws#name:}
+  clients=$(hyprctl -j clients)
+  keep=$($JQ -c --argjson c "$clients" --arg ws "$ws" '(.presenter.strip // []) | map(select(
+          .address as $a | any($c[]; .address == $a and .floating and .workspace.name == $ws)))' <<<"$(state)")
+  state_set --argjson k "$keep" '.presenter.strip = $k'
+  local n; n=$($JQ length <<<"$keep"); (( n > 0 )) || return 0
+  # Visible-area geometry, same spacing tiled windows get: gaps_in on each
+  # side between windows, plus both borders.
+  local sep top bottom h w i addr wx
+  sep=$(( 2 * gi + 2 * border ))
+  top=$(( y + bh + sep )); bottom=$(( mbottom - gb - border )); h=$(( bottom - top ))
+  (( h > 0 )) || die "no room under the box for a strip"
+  w=$(( (bw - (n - 1) * sep) / n ))
+  for (( i = 0; i < n; i++ )); do
+    addr=$($JQ -r ".[$i].address" <<<"$keep")
+    wx=$(( x + i * (w + sep) ))
+    (( i == n - 1 )) && w=$(( x + bw - wx )) # last one absorbs rounding
+    wdsp "$addr" resize "x = $w, y = $h, relative = false" || true
+    wdsp "$addr" move "x = $wx, y = $top, relative = false" || true
+  done
+}
+
+strip_add() {
+  local win wj ws
+  win=$(active_window); [[ -n $win ]] || die "Focus a window first"
+  wj=$(win_json "$win"); ws=$(state | $JQ -r .presenter.workspace)
+  state_set --argjson w "$wj" '.presenter.strip = (((.presenter.strip // []) | map(select(.address != $w.address)))
+    + [{ address: $w.address, floating: $w.floating, at: $w.at, size: $w.size }])'
+  [[ $(field '"\(.fullscreen)\(.fullscreenClient)"' "$wj") == 00 ]] ||
+    wdsp "$win" fullscreen_state "internal = 0, client = 0"
+  if [[ $(field .workspace.name "$wj") != "${ws#name:}" ]]; then
+    wdsp "$win" move "workspace = \"$ws\", follow = false" || die "couldn't move the window to the presenter workspace"
+  fi
+  [[ $(field .floating "$wj") == true ]] || wdsp "$win" float 'action = "toggle"'
+  strip_layout
+}
+
+# Put one strip window back: re-tile it (into the box) or, if it was floating
+# before, restore its old geometry. $1 = strip entry JSON.
+strip_restore() {
+  local e addr; e=$1; addr=$(field .address "$e")
+  window_exists "$addr" || return 0
+  if [[ $(field .floating "$e") == true ]]; then
+    wdsp "$addr" resize "x = $(field '.size[0]' "$e"), y = $(field '.size[1]' "$e"), relative = false" || true
+    wdsp "$addr" move "x = $(field '.at[0]' "$e"), y = $(field '.at[1]' "$e"), relative = false" || true
+  elif [[ $(win_json "$addr" | $JQ -r .floating) == true ]]; then
+    wdsp "$addr" float 'action = "toggle"' || true
+  fi
+}
+
+strip_remove() {
+  local win e
+  win=$(active_window)
+  e=$(state | $JQ -c --arg a "$win" '[.presenter.strip // [] | .[] | select(.address == $a)][0] // empty')
+  [[ -n $e ]] || return 0
+  state_set --arg a "$win" '.presenter.strip |= map(select(.address != $a))'
+  # Back into the box tiled, even if it floated before entering the strip.
+  [[ $(win_json "$win" | $JQ -r .floating) != true ]] || wdsp "$win" float 'action = "toggle"'
+  strip_layout
+}
+
+# --- commands --------------------------------------------------------------
+cmd=${1:-status}; arg=${2:-}
+case $cmd in
+  init)
+    plugin_loaded || exit 0 # not loaded: nothing to restore, not an error
+    wait_enabled || exit 0
+    # A config reload keeps windows and tiles, so presenter mode survives it;
+    # only drop it if its window is gone (e.g. after a Hyprland restart).
+    # A config reload drops runtime workspace rules: re-apply the box gaps.
+    # They show on that workspace's next relayout (e.g. a window opening).
+    if presenter_active; then
+      p=$(state | $JQ -c .presenter)
+      ws_gaps "$(field .workspace "$p")" $(field '.box_gaps | map(tostring) | join(" ")' "$p") || true
+    fi
+    [[ $(state | $JQ -r '.sidebar_hidden // false') == true ]] || sidebar_show
+    ;;
+  status)
+    $JQ -n --argjson s "$(state)" --argjson t "$(tiles 2>/dev/null || echo null)" '{ state: $s, tiles: $t }'
+    ;;
+  sidebar)
+    require_tiles
+    presenter_active && [[ $arg != show ]] && die "Exit presenter mode first"
+    case $arg in
+      show) sidebar_show ;;
+      hide) sidebar_hide ;;
+      toggle|"") mon=$(target_monitor); if [[ -n $mon && -n $(sidebar_tile "$mon") ]]; then sidebar_hide; else sidebar_show; fi ;;
+      *) die "usage: regionctl sidebar show|hide|toggle" ;;
+    esac
+    ;;
+  presenter)
+    require_tiles
+    case $arg in
+      enter) presenter_enter ;;
+      exit) presenter_exit ;;
+      toggle|"") if presenter_active; then presenter_exit; else presenter_enter; fi ;;
+      *) die "usage: regionctl presenter enter|exit|toggle" ;;
+    esac
+    ;;
+  region)
+    presenter_active && [[ -s $REGION_FILE ]] || exit 1
+    cat "$REGION_FILE"
+    ;;
+  strip)
+    require_tiles
+    presenter_active || die "The strip only exists in presenter mode"
+    case $arg in
+      add) strip_add ;;
+      remove) strip_remove ;;
+      toggle|"")
+        w=$(active_window)
+        if [[ $(state | $JQ -r --arg a "$w" 'any(.presenter.strip // [] | .[]; .address == $a)') == true ]]; then strip_remove; else strip_add; fi ;;
+      retile) strip_layout ;;
+      *) die "usage: regionctl strip add|remove|toggle|retile" ;;
+    esac
+    ;;
+  focus|move)
+    require_tiles
+    mon=$(target_monitor); [[ -n $mon ]] || die "no sidebar monitor"
+    case $arg in
+      sidebar) t=$(sidebar_tile "$mon") ;;
+      main) t=$(main_tile "$mon") ;;
+      *) die "usage: regionctl $cmd main|sidebar" ;;
+    esac
+    [[ -n $t ]] || die "no $arg region"
+    ws=$(field .activeWorkspace.selector "$t")
+    if [[ $cmd == focus ]]; then focus_ws "$ws"
+    else ev "hl.dispatch(hl.dsp.window.move({ workspace = \"$ws\" }))" >/dev/null || die "move failed"; fi
+    ;;
+  fullscreen)
+    # Same as SUPER+F / SUPER+CTRL+F in hyprland.lua, for the menu. Acts on
+    # the active window (the menu's layer surface doesn't take that over).
+    case $arg in
+      region|"")
+        # Maximized in its region + app told it's fullscreen; toggles.
+        if [[ $(hyprctl -j activewindow | $JQ -r '"\(.fullscreen) \(.fullscreenClient)"') == "1 2" ]]; then
+          ev 'hl.dispatch(hl.dsp.window.fullscreen_state({ internal = 0, client = 0 }))' >/dev/null
+        else
+          ev 'hl.dispatch(hl.dsp.window.fullscreen_state({ internal = 1, client = 2 }))' >/dev/null
+        fi ;;
+      true) ev 'hl.dispatch(hl.dsp.window.fullscreen({ mode = "fullscreen" }))' >/dev/null ;;
+      *) die "usage: regionctl fullscreen region|true" ;;
+    esac
+    ;;
+  reset)
+    require_tiles
+    presenter_active && presenter_exit_inner
+    mon=$(target_monitor)
+    side=$( [[ -n $mon ]] && sidebar_tile "$mon" || true)
+    if [[ -n $side ]]; then
+      focus_ws "$(field .activeWorkspace.selector "$side")"
+      ev 'hl.plugin.hymission.tile_remove()' >/dev/null || die "couldn't remove the sidebar"
+    fi
+    rm -f "$STATE"
+    state_set '.sidebar_hidden = true'
+    info "Regions reset: sidebar removed (its windows stay on the sidebar workspaces, e.g. \"$SIDEBAR_WS\")"
+    ;;
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

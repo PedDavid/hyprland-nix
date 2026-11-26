@@ -1,0 +1,49 @@
+#!/bin/sh
+# Region command: resolve a share region and print <monitor>@x,y,w,h (the
+# format xdph expects); non-zero exit = cancelled. Also records it in
+# $XDG_RUNTIME_DIR/share-region, which the Quickshell config
+# (~/.config/hypr-nix/quickshell/shell.qml) outlines while sharing.
+#
+# Mode comes from $1: "main" (preset) or "select" (slurp drag). With no arg
+# it asks via fuzzel (standalone use). ,share-picker passes the mode so it
+# doesn't stack a second menu on top of its own.
+
+# "main" is the presenter box while presenter mode is on (1920x1080 at the
+# top-left of the main region, see ,hyprland-regionctl), so the preselected
+# picker entry shares exactly what's being presented. Otherwise it's the box
+# Super+Alt+4 floats a window into (gTile 8x6 grid, cols 3-6, rows 1-4, on the
+# focused monitor), computed with the same formula as that bind in
+# hypr-nix/hyprland.lua (10px gap, reserved bar area; at/size exclude the
+# border). Old fixed value kept as the fallback.
+main_fallback='DP-1@964,40,1912,1035'
+main_region() {
+  "$HOME/.local/bin/,hyprland-regionctl" region 2>/dev/null && return
+  hyprctl -j monitors 2>/dev/null | jq -r '.[] | select(.focused) |
+    (.width / .scale - .reserved[0] - .reserved[2] - 20) as $w |
+    (.height / .scale - .reserved[1] - .reserved[3] - 20) as $h |
+    "\(.name)@\((.x + .reserved[0] + 10 + $w * 2 / 8) | floor),\(.y + .reserved[1] + 10)," +
+    "\(($w * 4 / 8) | floor),\(($h * 4 / 6) | floor)"' | grep . || echo "$main_fallback"
+}
+
+mode=$1
+if [ -z "$mode" ]; then
+  # fuzzel is host-built and breaks under the nixGL env xdph passes down.
+  choice=$(printf 'Main region\nSelect region\n' |
+    env -u LD_LIBRARY_PATH -u LIBGL_DRIVERS_PATH -u LIBVA_DRIVERS_PATH \
+      "$HOME/.local/bin/fuzzel" --config="$HOME/.config/hypr-nix/fuzzel.ini" \
+      --dmenu --lines=2 --prompt='Share: ') || exit 1
+  case $choice in
+    'Main region')   mode=main ;;
+    'Select region') mode=select ;;
+    *) exit 1 ;;
+  esac
+fi
+
+case $mode in
+  main)   region=$(main_region) ;;
+  select) region=$(slurp -f '%o@%x,%y,%w,%h') || exit 1 ;;
+  *) exit 1 ;;
+esac
+
+printf '%s\n' "$region" > "${XDG_RUNTIME_DIR:?}/share-region"
+echo "$region"

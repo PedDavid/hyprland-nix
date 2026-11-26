@@ -1,0 +1,43 @@
+# Voxtype — driven by the compositor, not its built-in evdev hotkey.
+# The daemon is autostarted (plain `voxtype daemon`) from hypr-nix/hyprland.lua,
+# and ALT+SPACE there calls `voxtype record toggle`
+# (pass `--auto-submit` to `record toggle` on a bind to also press Enter;
+# it is a record-command flag, not a config key). The built-in hotkey is turned off via [hotkey] enabled below.
+#
+# Schema verified against `voxtype config` output and the shipped
+# default-config.toml — unknown sections/keys are silently ignored, so only
+# real ones are set below.
+
+# ONNX Parakeet TDT (int8) — CPU whisper.cpp here ran ~15x realtime (unusable),
+# this does ~0.5s for a 3s clip. Costs ~+500MB RAM over whisper base.en.
+engine = "parakeet"
+
+[hotkey]
+# Keep the built-in evdev hotkey off: the compositor drives record start/stop,
+# so running `voxtype` never grabs a global key or needs `input` group.
+enabled = false
+mode = "toggle"
+
+[parakeet]
+model = "parakeet-unified-en-0.6b"
+streaming = true
+streaming_chunk_secs = 2.0
+streaming_left_context_secs = 1.6
+streaming_right_context_secs = 0.0
+
+[osd]
+frontend = "quickshell"
+
+[output]
+# Log each finished dictation (for filler-word stats). VOXTYPE_TRANSCRIPT comes
+# from the locally patched voxtype (~/src/voxtype, branch transcript-hook).
+post_output_command = "~/.config/voxtype/log-dictation.sh"
+
+[output.notification]
+on_recording_start = false
+on_recording_stop = false
+on_transcription = false
+
+[audio]
+# Safety cap on a single recording (default 60s cut off long streaming dictation).
+max_duration_secs = 600

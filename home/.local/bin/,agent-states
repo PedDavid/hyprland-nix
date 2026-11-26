@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# Emit the state of every coding agent (kiro-cli, Claude Code) running in a kitty
+# window, as a JSON array, for the Quickshell agent widget (see
+# hypr-nix/quickshell/shell.qml).
+#
+# Both agents report their own state with OSC 7501 (Program Status Protocol;
+# app=kiro-cli / app=claude-code) and kitty keeps the record per window. A kitty watcher
+# (hypr-nix/kitty-agents-watcher.py) publishes every window's record, cwd, class
+# and foreground processes to $XDG_STATE_HOME/agent-states/published/kitty-<pid>.json on each
+# change; the bar runs this script when that happens. This script only reads
+# those files -- it never talks to kitty.
+#
+# The agent's root record, mapped onto the widget's three states:
+#   blocked            -> blocked  (waiting on the user)
+#   working            -> working
+#   done / idle / error -> idle    (done = finished turn not yet seen; also notifies)
+#
+# Output: JSON array on stdout, one object per kiro window:
+#   [{"agent":"kiro|claude","addr":"<hypr window address>","pid":<win pid>,"cwd":"...",
+#     "state":"blocked|idle|working","title":"..."}]
+# Empty array when no agent windows exist. Never fails the caller. Safe to run by
+# hand; it raises/closes notifications as a side effect.
+
+set -uo pipefail
+
+command -v jq >/dev/null 2>&1 || { echo "[]"; exit 0; }
+
+# Published files of live kitty instances; a crashed kitty leaves a stale one.
+base_dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-states"
+pub_dir="$base_dir/published"
+files=()
+for f in "$pub_dir"/kitty-*.json; do
+  [ -f "$f" ] || continue
+  kp="${f##*/kitty-}"; kp="${kp%.json}"
+  if [[ "$kp" =~ ^[0-9]+$ ]] && [ -d "/proc/$kp" ]; then files+=("$f"); else rm -f "$f"; fi
+done
+[ "${#files[@]}" -eq 0 ] && { echo "[]"; exit 0; }
+
+hypr_json="$(hyprctl -j clients 2>/dev/null || echo '[]')"
+tab_title_dir="$HOME/.kiro/state/zai-tab-title"
+state_dir="$base_dir/windows"   # per-window last state + open notification id
+mkdir -p "$state_dir" 2>/dev/null || true
+
+# kiro holds ~/.kiro/sessions/<hash>/sess_<id>/.lock while a chat is open, with
+# the owning process's PID in it (kiro's bun child, one of the window's
+# foreground processes). Map PID -> session id once per run.
+declare -A lock_sid=()
+for lf in "$HOME"/.kiro/sessions/*/sess_*/.lock; do
+  [ -f "$lf" ] || continue
+  lp="$(jq -r '.pid // empty' "$lf" 2>/dev/null)"
+  [[ "$lp" =~ ^[0-9]+$ ]] && kill -0 "$lp" 2>/dev/null || continue
+  lock_sid[$lp]="$(basename "$(dirname "$lf")")"
+done
+
+# Hyprland window address for a kitty OS window. Single-instance kitty gives
+# every window the same PID, so the OS window's class is the key (the launcher
+# ,hyprland-terminal-cwd sets a unique kitty-<ns>); fall back to matching the
+# window pid's /proc ancestry when each window is its own kitty process.
+addr_for() {
+  local win_pid="$1" wm_class="$2" anc="" p a
+  a="$(printf '%s' "$hypr_json" | jq -r --arg c "$wm_class" \
+    'map(select(.class == $c)) | if length == 1 then .[0].address else "" end' 2>/dev/null)"
+  [ -n "$a" ] && { printf '%s' "$a"; return; }
+  [ "${win_pid:-0}" -gt 0 ] 2>/dev/null || return
+  p="$win_pid"
+  while [ "${p:-1}" -gt 1 ]; do
+    anc="${anc:+$anc,}$p"
+    p="$(awk '/^PPid:/{print $2}' "/proc/$p/status" 2>/dev/null || echo 1)"
+  done
+  printf '%s' "$hypr_json" | jq -r --argjson a "[${anc:-0}]" \
+    'map(select(.pid as $p | $a | index($p))) | .[0].address // ""' 2>/dev/null
+}
+
+# Claude Code keeps <config>/sessions/<pid>.json ({sessionId, ...}) for each
+# running claude process, and the chat's title as the last custom-title
+# (/rename) or ai-title line of <config>/projects/<cwd slug>/<sessionId>.jsonl.
+claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.config/claude}"
+[ -d "$claude_dir/sessions" ] || claude_dir="$HOME/.claude"
+claude_title() {
+  local fg_pids="$1" p sid="" tf
+  for p in $fg_pids; do
+    [ -f "$claude_dir/sessions/$p.json" ] || continue
+    sid="$(jq -r '.sessionId // ""' "$claude_dir/sessions/$p.json" 2>/dev/null)"
+    [[ "$sid" =~ ^[0-9a-fA-F-]{36}$ ]] && break
+    sid=""
+  done
+  [ -n "$sid" ] || return
+  for tf in "$claude_dir"/projects/*/"$sid".jsonl; do
+    [ -f "$tf" ] || continue
+    grep -aE '"type":"(custom|ai)-title"' "$tf" 2>/dev/null | tail -n 1 \
+      | jq -r '.customTitle // .aiTitle // empty' 2>/dev/null
+    return
+  done
+}
+
+# Chat name. kiro: the zai tab-title for the session, else the chat's own title;
+# the session is the .lock whose PID is a foreground process of the window.
+# Claude: see claude_title. Either way the folder is the last resort. Known gap:
+# under zmx (`k`) the agent isn't in the window's process group, so those
+# windows fall back to the folder name.
+title_for() {
+  local agent="$1" fg_pids="$2" cwd="$3" sid="" p t="" sf
+  if [ "$agent" = "claude" ]; then
+    t="$(claude_title "$fg_pids")"
+    [ -n "$t" ] || t="$(basename "${cwd:-claude}")"
+    printf '%s' "$t"
+    return
+  fi
+  for p in $fg_pids; do
+    [ -n "${lock_sid[$p]:-}" ] && { sid="${lock_sid[$p]}"; break; }
+  done
+  if [[ "$sid" =~ ^sess_[0-9a-fA-F-]{36}$ ]]; then
+    [ -f "$tab_title_dir/$sid" ] && IFS=$'\t' read -r _ t < "$tab_title_dir/$sid" 2>/dev/null
+    if [ -z "$t" ]; then
+      for sf in "$HOME"/.kiro/sessions/*/"$sid"/session.json; do
+        [ -f "$sf" ] && t="$(jq -r '.title // ""' "$sf" 2>/dev/null)"
+        break
+      done
+    fi
+  fi
+  [ -n "$t" ] || t="$(basename "${cwd:-kiro}")"
+  printf '%s' "$t"
+}
+
+# Desktop notifications, raised on entering a state and closed on leaving it:
+#   blocked -> "Waiting for input" (critical), with the agent's own message when
+#              it sends one (Claude does: "approve Bash: <command>")
+#   done    -> "<chat title>" / project, the turn-finished toast. kitty drops the
+#              done record once you press a key in that window, which closes it.
+# The poller has no memory, so the last raw state and the raised notification id
+# live in per-window files. Hints: x-kiro-window lets the shell collapse toasts
+# per window and focus it on click; x-kiro-kitty-* select the window's own tab.
+notify_edge() {
+  local win_pid="$1" raw="$2" addr="$3" title="$4" kid="$5" sock="$6" cwd="$7" agent="$8" msg="$9"
+  local sfile="$state_dir/$win_pid" nfile="$state_dir/$win_pid.nid" last nid hint=()
+  local app="Kiro" key="kiro" icon
+  [ "$agent" = "claude" ] && { app="Claude"; key="claude"; }
+  # Toast icon: a local PNG if you have one, else the logo install.sh
+  # downloads (the repo doesn't ship logos), else the app's theme icon name.
+  # The app name is on the toast either way.
+  icon="$HOME/.local/share/icons/$key.png"
+  [ -f "$icon" ] || icon="${XDG_DATA_HOME:-$HOME/.local/share}/hyprland-nix/icons/$key.svg"
+  [ -f "$icon" ] || icon="$key"
+  last="$(cat "$sfile" 2>/dev/null || true)"
+  printf '%s' "$raw" > "$sfile" 2>/dev/null
+  [ "$raw" = "$last" ] && return
+  nid="$(cat "$nfile" 2>/dev/null || true)"
+  if [[ "$nid" =~ ^[0-9]+$ ]] && command -v gdbus >/dev/null 2>&1; then
+    gdbus call --session --dest org.freedesktop.Notifications \
+      --object-path /org/freedesktop/Notifications \
+      --method org.freedesktop.Notifications.CloseNotification "$nid" >/dev/null 2>&1 &
+  fi
+  rm -f "$nfile" 2>/dev/null
+  command -v notify-send >/dev/null 2>&1 || return
+  [ -n "$addr" ] && hint=(-h "string:x-kiro-window:$addr")
+  hint+=(-h "string:x-kiro-kitty-id:$kid" -h "string:x-kiro-kitty-socket:$sock")
+  case "$raw" in
+    blocked) nid="$(notify-send -a "$app" -i "$icon" -u critical --print-id "${hint[@]}" \
+               "Waiting for input" "$title${msg:+: $msg}" 2>/dev/null || true)" ;;
+    done)    nid="$(notify-send -a "$app" -i "$icon" -u normal \
+               -t 10000 --print-id "${hint[@]}" "$title" "$(basename "${cwd:-kiro}")" 2>/dev/null || true)" ;;
+    *) return ;;
+  esac
+  [[ "$nid" =~ ^[0-9]+$ ]] && printf '%s' "$nid" > "$nfile" 2>/dev/null
+}
+
+# One \x1f-separated line per agent window: agent, kitty window id, pid,
+# OS-window class, raw state, cwd, kitty socket, foreground pids, status message. A window
+# counts if an agent owns its root record or is in the foreground; no record
+# (e.g. done already seen) reads as idle. (Not tabs: IFS whitespace would
+# collapse empty fields.)
+mapfile -t wins < <(
+  jq -r '
+    {"kiro-cli": "kiro", "claude-code": "claude"} as $apps
+    | .socket as $s | .windows[]
+    | ((.program_status // []) | map(select(.id == "" and $apps[.app])) | .[0]) as $r
+    | ([.fg[]? | (.cmdline[0] // "") | split("/") | last] as $fg
+       | if any($fg[]; test("^kiro-cli")) then "kiro"
+         elif any($fg[]; . == "claude") then "claude" else null end) as $fga
+    | (if $r then $apps[$r.app] else $fga end) as $agent
+    | select($agent)
+    | [$agent, .id, (.pid // 0), (.wm_class // ""), ($r.state // "idle"), (.cwd // ""), ($s // ""),
+       ([.fg[]?.pid | tostring] | join(" ")), ($r.msg // "")]
+    | map(tostring) | join("\u001f")
+  ' "${files[@]}" 2>/dev/null
+)
+emit=()
+for fields in "${wins[@]}"; do
+  IFS=$'\x1f' read -r agent kid win_pid wm_class raw cwd sock fg_pids msg <<<"$fields"
+  case "$raw" in blocked|working) state="$raw" ;; *) state="idle" ;; esac
+  addr="$(addr_for "$win_pid" "$wm_class")"
+  title="$(title_for "$agent" "$fg_pids" "$cwd")"
+  notify_edge "$win_pid" "$raw" "$addr" "$title" "$kid" "$sock" "$cwd" "$agent" "$msg"
+  obj="$(jq -cn --arg agent "$agent" --arg addr "$addr" --argjson pid "${win_pid:-0}" \
+    --arg cwd "$cwd" --arg state "$state" --arg title "$title" \
+    '{agent:$agent,addr:$addr,pid:$pid,cwd:$cwd,state:$state,title:$title}' 2>/dev/null)" || continue
+  emit+=("$obj")
+done
+
+# Drop per-window state for windows that are gone (closing any notification they
+# left up), so a reused pid can't inherit a stale state and suppress a real one.
+for sf in "$state_dir"/*; do
+  [ -f "$sf" ] || continue
+  pid="$(basename "$sf")"; pid="${pid%.nid}"
+  [ -d "/proc/$pid" ] && continue
+  if [[ "$sf" == *.nid ]] && command -v gdbus >/dev/null 2>&1; then
+    nid="$(cat "$sf" 2>/dev/null || true)"
+    [[ "$nid" =~ ^[0-9]+$ ]] && gdbus call --session --dest org.freedesktop.Notifications \
+      --object-path /org/freedesktop/Notifications \
+      --method org.freedesktop.Notifications.CloseNotification "$nid" >/dev/null 2>&1 &
+  fi
+  rm -f "$sf" 2>/dev/null
+done
+
+if [ "${#emit[@]}" -eq 0 ]; then
+  echo "[]"
+else
+  printf '%s\n' "${emit[@]}" | jq -cs '.' 2>/dev/null || echo "[]"
+fi

@@ -1,0 +1,185 @@
+From 4391886e354b59da75c61dc14c72b385f45bb220 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Thu, 26 Nov 2026 10:37:15 +0000
+Subject: [PATCH 2/2] tiles: optional SUPER-gated divider drag + column-resize
+ cursor
+
+---
+ README.md                |  6 ++--
+ src/main.cpp             |  1 +
+ src/tiles_controller.cpp | 72 +++++++++++++++++++++++++++++++---------
+ 3 files changed, 62 insertions(+), 17 deletions(-)
+
+diff --git a/README.md b/README.md
+index 5dbd1e5..89044c0 100644
+--- a/README.md
++++ b/README.md
+@@ -710,6 +710,7 @@ hl.config({ plugin = { hymission = {
+     tiles_enabled = 1,
+     tile_min_width = 240,       -- logical pixels
+     tile_divider_hit_width = 8, -- total divider hit width
++    tile_divider_modifier = 0,  -- 1: dividers need SUPER (left or right drag)
+ } } })
+ 
+ hl.plugin.hymission.tile_add() -- split the focused tile, create a workspace
+@@ -732,8 +733,9 @@ already on that monitor. `side = "left"` places the new tile left of the focused
+ (default `"right"`). The new width comes from the focused tile. Resize accepts
+ either `width` or `delta`, with an optional `neighbor = "left"` or `"right"`;
+ percentages refer to the physical monitor's logical width. Tile boundaries have
+-no persistent divider line. Drag a boundary to
+-resize its adjacent pair; Esc restores the starting widths. Removing a tile
++no persistent divider line; the cursor turns into a column-resize arrow over a
++boundary. Drag a boundary (with `tile_divider_modifier = 1`: hold SUPER and drag
++with either button) to resize its adjacent pair; Esc restores the starting widths. Removing a tile
+ hides its workspace without merging or closing its windows. Disabling tiles
+ keeps the focused workspace and restores the full output area.
+ 
+diff --git a/src/main.cpp b/src/main.cpp
+index 00b150a..4a0e606 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -445,6 +445,7 @@ static void registerConfigValues() {
+     INT_CONF("tiles_enabled", 0);
+     INT_CONF("tile_min_width", 240);
+     INT_CONF("tile_divider_hit_width", 8);
++    INT_CONF("tile_divider_modifier", 0);
+     INT_CONF("stage_scrolling_desktop_edge_width", 32);
+     INT_CONF("stage_scrolling_preview_edge_width", 16);
+     INT_CONF("stage_padding", -1);
+diff --git a/src/tiles_controller.cpp b/src/tiles_controller.cpp
+index abadd7a..bb4a570 100644
+--- a/src/tiles_controller.cpp
++++ b/src/tiles_controller.cpp
+@@ -38,6 +38,7 @@
+ 
+ #include <hyprland/src/output/Monitor.hpp>
+ #include <hyprland/src/pointer/PointerManager.hpp>
++#include <hyprland/src/pointer/cursor/CursorShapeOverrideController.hpp>
+ #include <hyprland/src/pointer/PointerController.hpp>
+ #include <hyprland/src/render/scene/SceneSelection.hpp>
+ #include <hyprland/src/render/pass/RectPassElement.hpp>
+@@ -124,6 +125,8 @@ struct TilesController::Impl {
+     std::optional<Resize> resize;
+     std::unique_ptr<IdleTask> resizeDeferred;
+     bool resizeReleasePending = false;
++    uint32_t resizeButton = 0;
++    bool dividerCursor = false;
+     struct Transfer {
+         PHLMONITORREF sourceMonitor, targetMonitor;
+         tiles::Id source=0;
+@@ -289,36 +292,73 @@ struct TilesController::Impl {
+         auto r=std::move(*resize); resize.reset();
+         if (auto* o=output(r.monitor.lock()); cancel && o && r.drag.cancel(o->model)) apply(*o);
+         interaction=Owner::None;
++        dividerCursorUpdate();
+     }
+     void pointer(const Vector2D& pos, Event::SCallbackInfo& info) {
+-        if (!resize) return;
++        if (!resize) { dividerCursorUpdate(pos); return; }
+         info.cancelled=true;
+         resize->pointerX=inputPosition(resize->monitor.lock(),pos).x;
+         if (!resizeDeferred) resizeDeferred=IdleTask::later([this] { flushResize(); });
+     }
++    // Divider index under `pos`, if any (within tile_divider_hit_width).
++    std::optional<size_t> dividerAt(const PHLMONITOR& mon, const Vector2D& pos) {
++        if (!active(mon) || mon->m_activeSpecialWorkspace || !mon->logicalBoxMinusReserved().containsPoint(pos)) return std::nullopt;
++        auto* o=output(mon);
++        const auto input=inputPosition(mon,pos);
++        const auto slop=std::clamp(static_cast<double>(integer("tile_divider_hit_width",8)),1.0,o->model.state().minimum/2)/2;
++        for (size_t i=0;i+1<o->model.state().tiles.size();++i) {
++            const auto b=o->model.box(i);
++            if (std::abs(input.x-b.x-b.width)<=slop) return i;
++        }
++        return std::nullopt;
++    }
++    // tile_divider_modifier = 1: dividers only react with SUPER held, to
++    // either the left or right button (matching SUPER+RMB window resize).
++    bool dividerNeedsSuper() { return integer("tile_divider_modifier",0)!=0; }
++    static bool superHeld() { return !!(g_pInputManager->getModsFromAllKBs() & Input::HL_MODIFIER_META); }
++    // Show a column-resize cursor whenever a press here would start a divider
++    // drag (and during one). Only touches the override on transitions.
++    void dividerCursorUpdate(std::optional<Vector2D> at=std::nullopt, std::optional<bool> meta=std::nullopt) {
++        bool want=resize.has_value();
++        if (!want && !stopping && !locked() && interaction==Owner::None && !(overview && overview())) {
++            const auto* drag=g_layoutManager->dragController().get();
++            if ((!dividerNeedsSuper() || meta.value_or(superHeld())) && !(drag && drag->target())) {
++                const auto pos=at.value_or(g_pInputManager->getMouseCoordsInternal());
++                want=dividerAt(State::monitorState()->query().vec(pos).run(),pos).has_value();
++            }
++        }
++        if (want==dividerCursor) return;
++        dividerCursor=want;
++        if (want) Pointer::Cursor::overrideController->setOverride("col-resize",Pointer::Cursor::CURSOR_OVERRIDE_SPECIAL_ACTION);
++        else Pointer::Cursor::overrideController->unsetOverride(Pointer::Cursor::CURSOR_OVERRIDE_SPECIAL_ACTION);
++    }
++    void dividerCursorClear() {
++        if (!dividerCursor) return;
++        dividerCursor=false;
++        Pointer::Cursor::overrideController->unsetOverride(Pointer::Cursor::CURSOR_OVERRIDE_SPECIAL_ACTION);
++    }
+     bool dividerButton(const IPointer::SButtonEvent& event, Event::SCallbackInfo& info) {
+-        if (event.button!=BTN_LEFT) return false;
+         if (event.state==WL_POINTER_BUTTON_STATE_RELEASED && resizeReleasePending) {
++            if (event.button!=resizeButton) return false;
+             flushResize(); endResize(false); resizeReleasePending=false; info.cancelled=true; return true;
+         }
++        const bool needSuper=dividerNeedsSuper();
++        if (event.button!=BTN_LEFT && !(needSuper && event.button==BTN_RIGHT)) return false;
+         if (info.cancelled || locked() || event.state!=WL_POINTER_BUTTON_STATE_PRESSED || interaction!=Owner::None || (overview && overview()) ||
+             g_pInputManager->pointerConstraints().nativeActive() || g_pInputManager->pointerConstraints().blocksAbsoluteMotion()) return false;
++        if (needSuper && !superHeld()) return false;
+         const auto pos=g_pInputManager->getMouseCoordsInternal();
+         auto mon=State::monitorState()->query().vec(pos).run();
+-        if (!active(mon) || mon->m_activeSpecialWorkspace || !mon->logicalBoxMinusReserved().containsPoint(pos)) return false;
++        const auto i=dividerAt(mon,pos);
++        if (!i) return false;
+         auto* o=output(mon);
+         const auto input=inputPosition(mon,pos);
+-        const auto slop=std::clamp(static_cast<double>(integer("tile_divider_hit_width",8)),1.0,o->model.state().minimum/2)/2;
+-        for (size_t i=0;i+1<o->model.state().tiles.size();++i) {
+-            const auto b=o->model.box(i);
+-            if (std::abs(input.x-b.x-b.width)>slop) continue;
+-            auto d=tiles::DividerDrag::begin(o->model,i,input.x);
+-            if (!d) return false;
+-            resize=Resize{mon,*d,input.x}; resizeReleasePending=true; interaction=Owner::Resize;
+-            g_pSeatManager->setPointerFocus(nullptr,{});
+-            info.cancelled=true; return true;
+-        }
+-        return false;
++        auto d=tiles::DividerDrag::begin(o->model,*i,input.x);
++        if (!d) return false;
++        resize=Resize{mon,*d,input.x}; resizeReleasePending=true; resizeButton=event.button; interaction=Owner::Resize;
++        g_pSeatManager->setPointerFocus(nullptr,{});
++        dividerCursorUpdate();
++        info.cancelled=true; return true;
+     }
+     void chrome(Event::SRenderStageEvent event) {
+         if (!event.context || event.stage!=RENDER_POST_WINDOWS || (!active(event.monitor) && !(transfer && transfer->dragging && transfer->targetMonitor==event.monitor)) || locked()) return;
+@@ -1304,6 +1344,7 @@ void TilesController::Impl::apply(Output& o, bool focusWindow, bool warp, bool i
+         (transfer->targetMonitor==mon && transfer->targetGeneration!=o.model.state().generation))) instance->finishTransfer(false);
+ }
+ void TilesController::Impl::collapse() {
++    dividerCursorClear();
+     collapsing=true;
+     Hyprutils::Utils::CScopeGuard restoreCameraScope{[this] { collapsing=false; }};
+     if (transfer) { transfer.reset(); interaction=Owner::None; }
+@@ -1378,7 +1419,7 @@ void TilesController::Impl::reconcile() {
+ }
+ 
+ TilesController::TilesController(HANDLE h, std::function<bool()> o,std::function<void()> changed,std::function<bool()> grouped) : m(std::make_unique<Impl>(h, std::move(o),std::move(changed),std::move(grouped))) { instance = this; Impl::self = m.get(); }
+-TilesController::~TilesController() { m->stopping = true; m->deferred.reset(); m->floatingDeferred.reset(); m->resizeDeferred.reset(); m->listeners.clear(); if (m->ready) m->collapse(); m->resetHooks(); Impl::self = nullptr; instance = nullptr; }
++TilesController::~TilesController() { m->stopping = true; m->dividerCursorClear(); m->deferred.reset(); m->floatingDeferred.reset(); m->resizeDeferred.reset(); m->listeners.clear(); if (m->ready) m->collapse(); m->resetHooks(); Impl::self = nullptr; instance = nullptr; }
+ TilesController* TilesController::get() { return instance; }
+ void TilesController::initialize() {
+     auto& e = Event::bus()->m_events;
+@@ -1422,6 +1463,7 @@ void TilesController::initialize() {
+         } }));
+     m->listeners.emplace_back(e.input.mouse.move.listen([this](const Vector2D& pos, Event::SCallbackInfo& info) { m->pointer(pos,info); }));
+     m->listeners.emplace_back(e.input.keyboard.key.listen([this](const IKeyboard::SKeyEvent& event, Event::SCallbackInfo& info) {
++        if (event.keycode==KEY_LEFTMETA || event.keycode==KEY_RIGHTMETA) m->dividerCursorUpdate(std::nullopt,event.state==WL_KEYBOARD_KEY_STATE_PRESSED);
+         const auto* drag=g_layoutManager->dragController().get();
+         if (m->ready && event.keycode==KEY_ESC && event.state==WL_KEYBOARD_KEY_STATE_PRESSED && drag && drag->target())
+             m->nativeDropCancelled=true;
+-- 
+2.56.0
+

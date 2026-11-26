@@ -1,0 +1,54 @@
+#!/bin/sh
+# App list for the Quickshell command menu (SUPER+SPACE, see shell.qml).
+# Emits one "Name<TAB>Icon" line per launchable application:
+#
+#   - j4-dmenu-desktop produces the authoritative, filtered name list (it
+#     honours NoDisplay / OnlyShowIn / TryExec and dedups across XDG dirs);
+#   - a minimal two-key awk pass over the [Desktop Entry] group of every
+#     .desktop builds a Name -> Icon map (we trust j4 for *which* apps count,
+#     this only annotates each with its Icon= — a theme name or absolute path);
+#   - the final awk joins them, leaving Icon empty when unmapped (the menu
+#     falls back to a generic glyph).
+#
+# Run under the host env-strip by the caller (j4 and the apps are host-context,
+# not nixGL). No arguments.
+set -eu
+
+J4="${HOME}/.nix-profile/bin/j4-dmenu-desktop"
+
+map=$(mktemp)
+names=$(mktemp)
+trap 'rm -f "$map" "$names"' EXIT
+
+# Build Name<TAB>Icon from the first Name/Icon in each file's [Desktop Entry]
+# group. `$1=="Name"` (exact) ignores localized `Name[xx]=` variants.
+# Join into one variable first: field splitting only applies to expansion
+# results, so a literal ":" between two expansions would glue their edges.
+dirs="${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+IFS=:
+for d in $dirs; do
+  ad="$d/applications"
+  [ -d "$ad" ] || continue
+  for f in "$ad"/*.desktop; do
+    # Skip unreadable files (e.g. root-only 0600 from a `sudo make install`):
+    # under `set -e` one awk failure would abort the whole list.
+    [ -r "$f" ] || continue
+    awk -F= '
+      /^\[/            { e = ($0 == "[Desktop Entry]") }
+      e && $1=="Name" && !n { n = $2 }
+      e && $1=="Icon" && !i { i = $2 }
+      END              { if (n) printf "%s\t%s\n", n, i }
+    ' "$f"
+  done
+done > "$map"
+unset IFS
+
+# j4 streams its filtered name list to the `cat >&3` dmenu; fd3 -> $names.
+# Nothing is selected, so nothing launches. j4's own output/warnings -> null.
+"$J4" --dmenu 'cat >&3' --no-generic --no-exec 3>"$names" 1>/dev/null 2>/dev/null || true
+
+# Join: for each j4 name, append its mapped icon (first wins), else empty.
+awk -F'\t' '
+  NR==FNR { if (!(($1) in ic)) ic[$1] = $2; next }
+          { print $0 "\t" (($0) in ic ? ic[$0] : "") }
+' "$map" "$names"

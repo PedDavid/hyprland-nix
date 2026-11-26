@@ -1,0 +1,38 @@
+#!/bin/bash
+
+# omarchy:summary=Open a new terminal in the focused terminal's working directory
+#
+# SUPER+RETURN calls this instead of launching kitty directly. The arguments
+# are the terminal command (nixGLIntel + kitty + --config, see
+# ~/.config/hypr-nix/hyprland.lua).
+#
+# kitty runs single-instance: one process owns every OS window, so a new
+# window costs ~10ms instead of a ~0.5s cold start (Python + Mesa/GL +
+# fontconfig init). Two consequences shape this script:
+#
+#   * CWD: every window shares the kitty PID, so we can't walk /proc from
+#     Hyprland's client PID to "the" shell. Instead, when a kitty window is
+#     focused, ask that instance over its control socket to open the window
+#     with --cwd=current (kitty resolves the focused window's foreground
+#     process CWD itself). Anything else focused → $HOME.
+#   * Identity: Hyprland reports the same PID for every window, so each OS
+#     window gets a unique class (kitty-<ns>). That class is the key that
+#     ,agent-states (and zai's notify-done.sh, if enabled) use
+#     to map a kitty window to its Hyprland address. Window rules must match
+#     `class:^kitty` rather than `class:^kitty$`.
+
+class="kitty-$(date +%s%N)"
+
+read -r aclass apid < <(hyprctl activewindow -j 2>/dev/null \
+  | jq -r '"\(.class // "-") \(.pid // 0)"')
+
+# The instance listens on @kitty-agents-<kitty pid> (listen_on in kitty.conf).
+if [[ $aclass == kitty* && $apid -gt 0 ]] \
+  && kitty @ --to "unix:@kitty-agents-$apid" launch --type=os-window \
+       --cwd=current --os-window-class="$class" >/dev/null 2>&1; then
+  exit 0
+fi
+
+# No kitty focused, or its socket didn't answer: go through --single-instance,
+# which reuses the running instance (or starts the first one).
+exec "$@" --single-instance --class "$class" --directory "$HOME"

@@ -1,0 +1,16 @@
+#!/bin/sh
+# j4-dmenu-desktop --wrapper for the command menu (SUPER+SPACE, see shell.qml's runEntry).
+# j4 calls it with the app's Exec argv, already under the host env-strip, so host (Ubuntu-built)
+# apps start with a clean env. Nix-built programs need nixGL's driver env instead, or they have no
+# EGL/GL (Quickshell runs without ever showing a window, kitty can't render): put it back for them.
+#
+# A program counts as Nix-built when its executable resolves into /nix/store. A script that starts a
+# Nix GUI is not detected; its .desktop Exec names nixGLIntel itself (Exec=nixGLIntel <script>).
+[ $# -gt 0 ] || exit 0
+nixgl=$HOME/.nix-profile/bin/nixGLIntel
+case "$(basename "$1")" in nixGL*) exec "$@" ;; esac       # already wrapped
+bin=$(command -v "$1" 2>/dev/null) || exec "$@"
+case "$(readlink -f "$bin")" in
+  /nix/store/*) [ -x "$nixgl" ] && exec "$nixgl" "$@" ;;
+esac
+exec "$@"

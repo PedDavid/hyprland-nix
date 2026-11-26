@@ -1,0 +1,8 @@
+# Installed to /usr/share/wayland-sessions by install.sh, @HOME@ filled in
+# (session files have no $HOME expansion).
+[Desktop Entry]
+Name=Hyprland (Nix)
+Comment=Hyprland + Quickshell from Nix
+Exec=@HOME@/.local/bin/hyprland-nix-session
+Type=Application
+DesktopNames=Hyprland

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# passmenu-fuzzel — pass + 2FA picker for the Hyprland (Nix) session, themed to
+# match the session launcher (same fuzzel.ini → visual integrity).
+#
+# Bound to CTRL+ALT+P in ~/.config/hypr-nix/hyprland.lua. Two fuzzel prompts:
+# pick an entry, then pick "password" or "2fa". fuzzel has no rofi-style
+# -modi/Tab mode switch, so the mode choice is a second prompt instead — both
+# use the same fuzzel.ini, so it looks like one consistent menu.
+#
+# Reuses the launcher-agnostic helpers already in ~/.local/bin, untouched:
+#   ,ls-pass  — lists the store (honors PASSWORD_STORE_DIR)
+#   2fa       — reads the entry's `YK:`/`2FA:` line, generates the OTP
+# password copy is `pass -c` directly. All copy-only (no wtype/xdotool here).
+#
+# Copy runs detached (setsid -f) so this picker exits and gpg's pinentry can
+# float on top — the Wayland stand-in for rofi-pass/rofi-2fa's `coproc`. Copy
+# errors surface via notify-send, same as those helpers; this includes `2fa`'s
+# "No `2FA:` nor `YK:` token available" when an entry has no OTP secret.
+#
+# Hyprland starts children with nixGL's LD_LIBRARY_PATH exported; pass, gpg,
+# 2fa's oathtool/ykman and wl-copy are host binaries that break under it, so
+# scrub those vars up front (as hyprland.lua wraps host execs in `env -u ...`).
+set -euo pipefail
+unset LD_LIBRARY_PATH LIBGL_DRIVERS_PATH LIBVA_DRIVERS_PATH
+
+pick() { fuzzel --dmenu --config="$HOME/.config/hypr-nix/fuzzel.ini" --prompt="$1"; }
+
+entry=$(,ls-pass | sort | pick 'pass ') || exit 0
+[ -n "$entry" ] || exit 0
+
+action=$(printf 'password\n2fa\n' | pick 'action ') || exit 0
+[ -n "$action" ] || exit 0
+
+case $action in
+  password) cmd=(pass -c -- "$entry") ;;
+  2fa)      cmd=(2fa  -c -- "$entry") ;;
+  *)        exit 0 ;;
+esac
+
+# Detached; capture stderr, notify on failure (matches rofi-pass/rofi-2fa).
+setsid -f bash -c '
+  err=$("$@" 2>&1 >/dev/null) || true
+  [ -n "$err" ] && notify-send --urgency critical --icon warning Warning "$err"
+' _ "${cmd[@]}"

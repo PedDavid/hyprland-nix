@@ -1,0 +1,6 @@
+# nix build output links
+result
+result-*
+# editor/tool backups
+*.bak
+*~
