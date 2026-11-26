@@ -25,7 +25,7 @@ install.sh
 ## Install
 
 ```bash
-git clone <this repo> ~/src/hyprland-nix
+git clone https://github.com/PedDavid/hyprland-nix.git ~/src/hyprland-nix
 ~/src/hyprland-nix/install.sh --dry-run   # see what it would do
 ~/src/hyprland-nix/install.sh
 ```
@@ -72,6 +72,11 @@ are still part of the build.
 
 Config edits need no Nix step. `hyprland.lua` reloads on save, and the
 Quickshell UIs hot-reload.
+
+In link mode the live config *is* this working tree. Git commands that
+rewrite files, such as `checkout`, `switch`, `rebase` or `stash`, also change
+the running session, and Hyprland can catch `hyprland.lua` mid-rewrite. Run
+`hyprctl reload` afterwards if `hyprctl configerrors` complains.
 
 ## Not in this repo
 
