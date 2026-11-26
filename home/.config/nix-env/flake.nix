@@ -13,9 +13,12 @@
     # The `default` package is CPU/Whisper, wrapped so wtype/wl-clipboard/
     # libnotify are on the binary's PATH (no host installs needed). Builds from
     # source (Rust + whisper.cpp) on first install/upgrade.
-    # Local patch (VOXTYPE_TRANSCRIPT for post_output_command, tests skipped).
-    # Revert to "github:peteonrails/voxtype" to go back to upstream.
-    voxtype.url = "git+file:///home/pedro.david/src/voxtype?ref=transcript-hook";
+    # Patched fork, branch transcript-hook: VOXTYPE_TRANSCRIPT for
+    # post_output_command (+ keep typed partials on an empty Final; tests
+    # skipped in the nix build). Work on it in a local clone, push, then
+    # `nix flake update voxtype`. Revert to "github:peteonrails/voxtype" to go
+    # back to upstream.
+    voxtype.url = "github:PedDavid/voxtype/transcript-hook";
     voxtype.inputs.nixpkgs.follows = "nixpkgs";
     # Workspace tiles (sidebar / presenter regions). Source only: built by
     # ./hymission/hymission.nix against *this* nixpkgs' hyprland — a plugin must

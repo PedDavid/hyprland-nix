@@ -138,16 +138,16 @@
       "locked": {
         "lastModified": 1794423450,
         "narHash": "sha256-zQy1IqwN41rf85q6CnmwaB6Ejd2lXKgo1YRX5Rp/gFM=",
-        "ref": "transcript-hook",
+        "owner": "PedDavid",
+        "repo": "voxtype",
         "rev": "9f2774fe2c4c401e19eca7b499b397c336ec2017",
-        "revCount": 1221,
-        "type": "git",
-        "url": "file:///home/pedro.david/src/voxtype"
+        "type": "github"
       },
       "original": {
+        "owner": "PedDavid",
         "ref": "transcript-hook",
-        "type": "git",
-        "url": "file:///home/pedro.david/src/voxtype"
+        "repo": "voxtype",
+        "type": "github"
       }
     }
   },
