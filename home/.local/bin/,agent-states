@@ -42,14 +42,22 @@ state_dir="$base_dir/windows"   # per-window last state + open notification id
 mkdir -p "$state_dir" 2>/dev/null || true
 
 # kiro holds ~/.kiro/sessions/<hash>/sess_<id>/.lock while a chat is open, with
-# the owning process's PID in it (kiro's bun child, one of the window's
-# foreground processes). Map PID -> session id once per run.
+# the owning process's PID in it. Which process owns it moves between kiro
+# releases: it used to be the bun child (a foreground process of the window);
+# on the KAS engine it is bun's node acp-server child, which runs in its own
+# process group without a tty, so kitty never lists it. Map the owner and its
+# ancestors (up to 4) -> session id once per run, so either layout resolves.
 declare -A lock_sid=()
 for lf in "$HOME"/.kiro/sessions/*/sess_*/.lock; do
   [ -f "$lf" ] || continue
   lp="$(jq -r '.pid // empty' "$lf" 2>/dev/null)"
   [[ "$lp" =~ ^[0-9]+$ ]] && kill -0 "$lp" 2>/dev/null || continue
-  lock_sid[$lp]="$(basename "$(dirname "$lf")")"
+  sid="$(basename "$(dirname "$lf")")"
+  for _ in 1 2 3 4 5; do
+    [[ "$lp" =~ ^[0-9]+$ && "$lp" -gt 1 ]] || break
+    lock_sid[$lp]="${lock_sid[$lp]:-$sid}"
+    lp="$(awk '/^PPid:/{print $2}' "/proc/$lp/status" 2>/dev/null)"
+  done
 done
 
 # Hyprland window address for a kitty OS window. Single-instance kitty gives
